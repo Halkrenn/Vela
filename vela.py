@@ -2,6 +2,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import sys
 import threading
 import time
@@ -43,10 +44,10 @@ PRIMARY_PROVIDER_LABELS = {
 }
 
 
-def _enable_windows_ansi() -> None:
+def _enable_windows_ansi() -> bool:
     """Enable Virtual Terminal ANSI escape sequences on Windows consoles when available."""
     if sys.platform != "win32":
-        return
+        return os.environ.get("TERM") != "dumb"
     try:
         import ctypes
 
@@ -54,9 +55,10 @@ def _enable_windows_ansi() -> None:
         handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
         mode = ctypes.c_uint32()
         if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+            return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
     except Exception:
         pass
+    return False
 
 
 class LiveSpinner:
@@ -492,7 +494,7 @@ class VelaSession(Commands):
     def _turn(self, line: str, mode: str, instructions: str) -> str | None:
         start = len(self.messages)
         self.messages.append({"role": "user", "content": line})
-        spinner = LiveSpinner(enabled=self.stream_tty)
+        spinner = LiveSpinner(enabled=self.stream_tty, stream=getattr(self, "spinner_stream", None))
         header_printed = False
         turn_tokens: int | None = None
         turn_rl: int | None = None
@@ -500,6 +502,22 @@ class VelaSession(Commands):
 
         if self.model.startswith("chatgpt_oauth:") and self.codex_session is None:
             self.codex_session = providers.CodexAppServerSession(cwd=self.cwd, sandbox=mode)
+
+        def confirm(action, details):
+            spinner.pause_and_clear()
+            try:
+                self.out_fn("\nCodex requests permission: " + action)
+                self.out_fn(json.dumps(details, ensure_ascii=True, indent=2))
+                return self.input_fn("Type yes to allow, Enter to deny: ").strip().lower() == "yes"
+            except EOFError:
+                return False
+            finally:
+                if not header_printed:
+                    spinner.resume()
+
+        if self.codex_session:
+            interactive = self.input_fn is not input or sys.stdin.isatty()
+            self.codex_session.confirm = confirm if interactive and mode == "workspace-write" else None
 
         def _on_event(evt: dict[str, Any]) -> None:
             nonlocal header_printed, turn_tokens, turn_rl, need_leading_newline_after_tool
@@ -592,8 +610,14 @@ class VelaSession(Commands):
         return None
 
     def run(self) -> None:
-        self.print_banner()
         try:
+            if (self.input_fn is input and self.out_fn is print and self.stream_tty
+                    and sys.stdin.isatty() and _enable_windows_ansi()
+                    and sys.stdout.encoding.lower().replace("-", "") == "utf8"):
+                from vela_terminal import Terminal
+                Terminal(self).run()
+                return
+            self.print_banner()
             while True:
                 try:
                     mode = self.sandbox if self.model.startswith(("google_oauth:", "chatgpt_oauth:")) else "chat"

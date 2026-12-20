@@ -1,0 +1,138 @@
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import providers
+import vela
+from test_providers import _FakePipePopen
+
+
+class PermissionTests(unittest.TestCase):
+    def setUp(self):
+        with patch.object(providers, "get_all_provider_statuses", return_value=[]):
+            self.s = vela.VelaSession(
+                initial_model="chatgpt_oauth:gpt-6.3-astra",
+                cwd=vela.CLI_DIR,
+                input_fn=Mock(side_effect=["yes", "", "no", "yes"]),
+                out_fn=Mock(),
+                delta_fn=Mock(),
+                stream_tty=False,
+            )
+        self.addCleanup(self.s.close)
+
+    def test_scope(self):
+        s = self.s
+        self.assertEqual(s.sandbox, "read-only")
+        s.handle_line("/mode edit")
+        self.assertEqual(s.sandbox, "workspace-write")
+        s.handle_line("/cwd ..")
+        self.assertEqual(s.sandbox, "read-only")
+        s.handle_line("/mode edit")
+        s.handle_line("/mode ro")
+        self.assertEqual(s.sandbox, "read-only")
+
+    def test_google_uses_sandbox_without_bypass(self):
+        for mode in ("read-only", "workspace-write"):
+            with (
+                patch.object(providers, "find_agy_bin", return_value="agy"),
+                patch.object(
+                    providers.subprocess, "Popen", side_effect=OSError("test launch")
+                ) as launch,
+            ):
+                with self.assertRaises(OSError):
+                    providers._stream_google_oauth("demo", "prompt", Path.cwd(), sandbox=mode)
+                args = launch.call_args.args[0]
+                self.assertIn("--sandbox", args)
+                self.assertNotIn("--dangerously-skip-permissions", args)
+                self.assertEqual("plan" in args, mode == "read-only")
+
+    def test_unrelated_and_unsupported_requests_are_denied(self):
+        session = providers.CodexAppServerSession(sandbox="workspace-write")
+        session.thread_id = "live"
+        session._active_turn_id = "now"
+        session.confirm = Mock(return_value=True)
+        with patch.object(session, "_send_json") as send:
+            for thread, turn in (("other", "now"), ("live", "old")):
+                session._answer_request(
+                    {
+                        "method": "item/commandExecution/requestApproval",
+                        "id": 10,
+                        "params": {"threadId": thread, "turnId": turn, "command": "echo test"},
+                    },
+                    {},
+                )
+                self.assertEqual(send.call_args.args[0]["result"], {"decision": "decline"})
+            session._answer_request({"method": "unknown", "id": "abc"}, {})
+            self.assertEqual(send.call_args.args[0]["error"]["code"], -32601)
+            session.confirm.assert_not_called()
+
+    def test_redirected_input_cannot_approve(self):
+        self.s.input_fn = input
+        self.s.handle_line("/mode edit")
+        with (
+            patch("sys.stdin.isatty", return_value=False),
+            patch.object(providers, "stream_model_messages", return_value={"reply": "ok"}),
+        ):
+            self.s.handle_line("hello")
+        self.assertIsNone(self.s.codex_session.confirm)
+
+    def test_requests(self):
+        starts, answers = [], []
+
+        def rpc(m):
+            if "method" not in m:
+                answers.append(m)
+                return []
+            if "id" not in m:
+                return []
+            result = {"id": m["id"], "result": {}}
+            if m["method"] == "thread/start":
+                starts.append(m["params"])
+                result["result"] = {"thread": {"id": "thread"}}
+            if m["method"] == "turn/start":
+                result["result"] = {"turn": {"id": "turn"}}
+                requests = [
+                    {
+                        "method": f"item/{kind}/requestApproval",
+                        "id": str(i),
+                        "params": {
+                            "threadId": "thread",
+                            "turnId": "turn",
+                            "command": "echo test",
+                            "grantRoot": "D:/example",
+                            "permissions": {"network": {"enabled": True}},
+                        },
+                    }
+                    for i, kind in enumerate(
+                        ["commandExecution", "fileChange", "permissions", "permissions"]
+                    )
+                ]
+                return [
+                    result,
+                    *requests,
+                    {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
+                ]
+            return [result]
+
+        with (
+            patch.object(providers, "find_codex_bin", return_value="fake"),
+            patch.object(providers.subprocess, "Popen", return_value=_FakePipePopen(rpc)) as popen,
+        ):
+            self.s.handle_line("/mode edit")
+            self.s.handle_line("hello")
+            self.s.handle_line("/review example")
+        self.assertEqual(starts[0]["cwd"], str(vela.CLI_DIR))
+        self.assertEqual(starts[0]["sandbox"], "workspace-write")
+        self.assertEqual(starts[0]["approvalPolicy"], "on-request")
+        self.assertEqual(starts[0]["approvalsReviewer"], "user")
+        self.assertNotIn("network_access=true", " ".join(popen.call_args.args[0]))
+        self.assertEqual(starts[1]["sandbox"], "read-only")
+        self.assertEqual(starts[1]["approvalPolicy"], "never")
+        self.assertEqual(self.s.input_fn.call_count, 4)
+        self.assertEqual(answers[0]["result"], {"decision": "accept"})
+        self.assertEqual(answers[1]["result"], {"decision": "decline"})
+        self.assertEqual(answers[2]["result"]["permissions"], {})
+        self.assertEqual(
+            answers[3]["result"], {"scope": "turn", "permissions": {"network": {"enabled": True}}}
+        )
+        self.assertEqual(answers[4]["result"], {"decision": "decline"})

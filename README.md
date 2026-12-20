@@ -26,7 +26,11 @@ On Windows, you can also double-click `vela.bat`. Use `/cwd <folder>` to open a 
 2. Run `/models` and pick a model by number.
 3. Ask a question, or try `/plan How should I test a CSV importer?`
 
-Type `/` for all commands or `/help model` to search. To browse commands offline, run `python vela.py --commands`.
+Type `/` to open the command menu. Keep typing to filter it, use ↑ and ↓ to move, and press Enter to choose. Tab fills in a command so you can add arguments. Esc closes the menu. Press Page Up or Page Down to scroll through the conversation.
+
+The bottom bar shows the selected account’s reported limits or OpenRouter balance. Vela checks that provider in the background about every 90 seconds while waiting for input. Use `/usage` to request a refresh. If the provider doesn't report a balance or limit, Vela shows “usage unavailable.”
+
+For full help, enter `/` on its own or use `/help model` to search. To browse commands offline, run `python vela.py --commands`.
 
 ## Everyday commands
 
@@ -79,10 +83,14 @@ Set keys in your environment or a local `.env` beside `vela.py`. Keep them out o
 
 ## Permissions and privacy
 
-Vela starts in read-only mode. `/mode edit` requests write access and `/mode ro` switches back. Both `/plan` and `/review` request read-only access for one prompt.
+Vela starts read-only by default. Check the project folder with `/cwd` before you enable edits. Use `/mode edit` to allow workspace changes, `/mode ro` to switch back, or `/mode` to check. Changing folders resets the mode to read-only. Both `/plan` and `/review` request read-only access for one prompt.
 
 > [!WARNING]
-> **Use trusted workspaces.** Vela relies on the provider to enforce permissions. Codex runs without approval prompts and has network access in edit mode. Antigravity skips permission prompts even in plan mode.
+> **Use trusted workspaces.** Edit mode lets a tool change files and run commands inside its allowed workspace without asking about each change. The provider enforces those limits.
+
+In an interactive Codex session, edit mode lets Codex request additional permissions. Review the action and its scope, then type `yes` to approve or press Enter to decline. Vela declines requests in read-only mode and when input is redirected. Vela does not force network access on.
+
+Antigravity runs with its sandbox enabled. Vela cannot relay its permission prompts, so actions that need extra permission may stop. Text-only providers cannot edit local files.
 
 Press **Ctrl+C** to interrupt a reply. `/retry` can repeat tool actions and incur charges. `/undo` removes a chat exchange and leaves files unchanged.
 
@@ -100,6 +108,8 @@ Resuming a chat keeps your current permissions.
 ## Development
 
 See [how Vela works](DESIGN.md). Run `python -m unittest discover -q` to test locally with simulated providers.
+
+To try the same files that GitHub packages, run `python package_vela.py dist/Vela`, then `python dist/Vela/vela.py --commands`. Choose a new output folder for each build. The package excludes local settings and credentials.
 
 ---
 

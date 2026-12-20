@@ -243,6 +243,9 @@ class Commands:
                 if target != self.cwd:
                     self._switch_context()
                     self.cwd = target
+                    if self.sandbox != "read-only":
+                        self.sandbox = "read-only"
+                        self.out_fn("New workspace opened read-only. Use /mode edit to allow changes here.")
             self.out_fn(f"Workspace: {self.cwd}")
         elif cmd == "mode":
             if arg:
@@ -253,7 +256,7 @@ class Commands:
                 self.sandbox = modes[arg.lower()]
                 if self.codex_session:
                     self.codex_session.set_context(sandbox=self.sandbox)
-            self.out_fn(f"Mode: {self.sandbox}")
+            self.out_fn(f"Mode: {self.sandbox} | Workspace: {self.cwd}")
         elif cmd == "model":
             if arg:
                 self._set_model(arg)

@@ -70,7 +70,7 @@ def parse_codex_rate_limits(rate_result: dict[str, Any]) -> dict[str, Any]:
     parts: list[str] = []
     for key in ("primary", "secondary"):
         win = rl.get(key)
-        if not isinstance(win, dict):
+        if not isinstance(win, dict) or win.get("usedPercent") is None:
             continue
         used = float(win.get("usedPercent") or 0.0)
         rem_pct = round(max(0.0, 100.0 - used), 1)
@@ -118,7 +118,9 @@ def parse_agy_usage_json(raw_stdout: str) -> dict[str, Any] | None:
         gname = str(grp.get("name") or "")
         short_g = "Gemini" if "gemini" in gname.lower() else ("3P" if ("claude" in gname.lower() or "gpt" in gname.lower()) else gname[:10])
         for b in grp.get("buckets") or []:
-            frac = float(b.get("remaining_fraction") if b.get("remaining_fraction") is not None else 0.0)
+            if b.get("remaining_fraction") is None:
+                continue
+            frac = float(b["remaining_fraction"])
             rem_pct = round(max(0.0, min(100.0, frac * 100.0)), 1)
             win = str(b.get("window") or b.get("name") or "")
             label = f"{short_g} {win}".strip()
@@ -211,8 +213,8 @@ def _fetch_openrouter_usage(env_path: Path) -> dict[str, Any] | None:
     try:
         data = _http_json("https://openrouter.ai/api/v1/credits", headers={"Authorization": f"Bearer {key}"}, timeout_s=6.0)
         d = data.get("data") or {}
-        total = float(d.get("total_credits") or 0.0)
-        used = float(d.get("total_usage") or 0.0)
+        total = float(d["total_credits"])
+        used = float(d["total_usage"])
         rem = max(0.0, total - used)
         rem_pct = round((rem / total) * 100.0, 1) if total > 0 else 0.0
         return {
@@ -1430,6 +1432,7 @@ class CodexAppServerSession:
     ) -> None:
         self.cwd = Path(cwd) if cwd else BASE_DIR
         self.sandbox = sandbox
+        self.confirm: Callable[[str, dict[str, Any]], bool] | None = None
         self.timeout_s = timeout_s
         self.proc: subprocess.Popen[str] | None = None
         self.thread_id: str | None = None
@@ -1516,7 +1519,7 @@ class CodexAppServerSession:
         codex_bin = find_codex_bin()
         if not codex_bin:
             raise RuntimeError("codex binary not found for ChatGPT OAuth.")
-        cmd = [codex_bin, "app-server", "-c", "sandbox_workspace_write.network_access=true", "--stdio"]
+        cmd = [codex_bin, "app-server", "--stdio"]
         self._responses.clear()
         while not self._notifs.empty():
             try:
@@ -1563,6 +1566,8 @@ class CodexAppServerSession:
         }
         if developer_instructions.strip():
             params["developerInstructions"] = developer_instructions.strip()
+        if self.confirm and self.sandbox == "workspace-write":
+            params.update(approvalPolicy="on-request", approvalsReviewer="user")
         res = self._request("thread/start", params, timeout=20.0)
         thread = res.get("thread") or {}
         tid = str(thread.get("id") or "")
@@ -1572,6 +1577,46 @@ class CodexAppServerSession:
         self.model_slug = model_slug
         self.developer_instructions = developer_instructions
         return tid
+
+    def _answer_request(self, msg: dict[str, Any], changes: dict[str, Any]) -> None:
+        """Only the active turn can request a grant. Never cache a decision."""
+        method = msg["method"]
+        p = msg.get("params") or {}
+        response = {"jsonrpc": "2.0", "id": msg["id"]}
+        active = (
+            self.confirm
+            and self.sandbox == "workspace-write"
+            and self.thread_id
+            and self.thread_id == p.get("threadId")
+            and self._active_turn_id
+            and self._active_turn_id == p.get("turnId")
+        )
+        details = {
+            key: p[key]
+            for key in ("reason", "cwd", "command", "networkApprovalContext", "grantRoot", "permissions")
+            if p.get(key) is not None
+        }
+        if method == "item/permissions/requestApproval":
+            allowed = active and p.get("permissions") and self.confirm("grant for this turn", details)
+            response["result"] = {"scope": "turn", "permissions": p["permissions"] if allowed else {}}
+        elif method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+            if method == "item/fileChange/requestApproval":
+                details["changes"] = changes.get(p.get("itemId"))
+                action = (
+                    "allow file changes"
+                    if not p.get("grantRoot")
+                    else "allow writes under this root for the session"
+                )
+                described = details["changes"] or p.get("grantRoot")
+            else:
+                action = "allow command or network access"
+                described = p.get("command") or p.get("networkApprovalContext")
+            allowed = active and described and self.confirm(action, details)
+            response["result"] = {"decision": "accept" if allowed else "decline"}
+        else:
+            response["error"] = {"code": -32601, "message": "Unsupported server request"}
+        with self._lock:
+            self._send_json(response)
 
     def interrupt_turn(self) -> None:
         """Best-effort interruption of the currently running turn."""
@@ -1618,6 +1663,7 @@ class CodexAppServerSession:
         total_tokens: int | None = None
         rate_limit_used_pct: int | None = None
         deadline = time.monotonic() + effective_timeout
+        changes = {}
 
         try:
             while True:
@@ -1635,12 +1681,16 @@ class CodexAppServerSession:
                     raise RuntimeError("Codex app-server closed before finishing turn.")
                 method = str(msg.get("method") or "")
                 params = msg.get("params") or {}
-                if method == "turn/started":
+                if "id" in msg and method:
+                    self._answer_request(msg, changes)
+                elif method == "turn/started":
                     _emit_event(on_event, {"type": "status", "text": "thinking"})
                 elif method == "item/started":
                     item = params.get("item") or {}
                     itype = str(item.get("type") or "")
-                    if itype == "reasoning":
+                    if itype == "fileChange":
+                        changes[item.get("id")] = item.get("changes")
+                    elif itype == "reasoning":
                         _emit_event(on_event, {"type": "status", "text": "thinking"})
                     elif itype == "commandExecution":
                         cmd = _clean_shell_command(str(item.get("command") or ""))
@@ -1727,11 +1777,9 @@ def _stream_google_oauth(
     agy_bin = find_agy_bin()
     if not agy_bin:
         raise RuntimeError("agy CLI not found on PATH for Google OAuth.")
-    cmd = [agy_bin, "--disable-slash-commands"]
+    cmd = [agy_bin, "--disable-slash-commands", "--sandbox"]
     if sandbox == "read-only":
-        cmd.extend(["--sandbox", "--mode", "plan", "--dangerously-skip-permissions"])
-    else:
-        cmd.extend(["--sandbox", "--dangerously-skip-permissions"])
+        cmd.extend(["--mode", "plan"])
     cmd.extend(["--output-format", "stream-json", "--model", slug, "-p", prompt])
 
     _emit_event(on_event, {"type": "status", "text": "thinking"})
