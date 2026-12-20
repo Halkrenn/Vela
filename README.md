@@ -1,74 +1,87 @@
-# Vela
+![Vela](assets/vela.svg)
 
-A lightweight harness for model intelligence.
+Vela is a lightweight command-line harness for AI models. Use one terminal to switch providers, plan changes, and review code across projects.
 
-> The model is the wind. Vela is the sail that catches it.
+*The model is the wind. Vela is the sail that catches it.*
 
-Vela takes its name from the Latin word for sails and the constellation of the same name. It gives you one terminal for working with different AI models across projects.
+## Quick start
 
-## Get started
-
-Vela uses Python 3.10 or newer and the Python standard library.
+**Python 3.10+** · No extra Python packages required
 
 ~~~sh
 git clone https://github.com/Halkrenn/Vela.git
 cd Vela
-python vela.py --commands
 python vela.py
 ~~~
 
-On Windows, double-click `vela.bat` or run it by path from any project folder. It keeps the folder you launched it from. Use `--cwd "path to project"` to start elsewhere. The launcher uses Python when available and falls back to uv.
+On Windows, you can also double-click `vela.bat`. Use `/cwd <folder>` to open a project.
 
-The `--commands` option works offline. Normal startup checks provider status. Type `/` to browse commands, `/help model` to search, or `//` to start a message with a literal slash.
+1. Run `/login` to connect an account, or [set an API key](#providers).
+2. Run `/models` and pick a model by number.
+3. Ask a question, or try `/plan How should I test a CSV importer?`
 
-## Choose a model
+Type `/` for all commands or `/help model` to search. To browse commands offline, run `python vela.py --commands`.
 
-Use `/login` for ChatGPT through Codex, Google through Antigravity, or OpenRouter. For direct API access, set the appropriate variable in your environment or in a local `.env` beside `vela.py`. Keep credentials out of chat and Git.
+## Everyday commands
 
-| Connection | Model prefix | Setup | Workspace tools |
-| --- | --- | --- | --- |
-| ChatGPT | `chatgpt_oauth:` | Codex CLI | Yes |
-| Google | `google_oauth:` | Antigravity CLI (`agy`) | Yes |
-| OpenRouter | `openrouter:` | Browser login or `OPENROUTER_API_KEY` | Text only |
-| OpenAI | `openai_api:` | `OPENAI_API_KEY` | Text only |
-| Gemini | `gemini_api:` | `GEMINI_API_KEY` | Text only |
-| Anthropic | `anthropic_api:` | `ANTHROPIC_API_KEY` | Text only |
-
-Browse with `/models` or enter `/model provider:slug`. Bare model names go to OpenRouter. Vela remembers the selection in `.vela_state.json`. Text-only connections receive conversation text. Paste relevant excerpts if you want those models to review code.
-
-## Try a session
-
-~~~text
-/models
-/favorite fast
-/plan How should we test the import feature?
-/save import-plan
-/diff staged
-/review Check the staged changes for missing tests
-/export review-notes
-~~~
-
-| Goal | Commands |
+| Task | Commands |
 | --- | --- |
-| Switch models | `/favorites`, `/use fast`, `/models filter` |
-| Check the workspace | `/cwd`, `/mode`, `/status`, `/doctor` |
-| See recent work | `/context`, `/history 5`, `/usage` |
-| Edit chat history | `/undo`, `/trim 3`, `/new` |
-| Resume a saved chat | `/sessions`, `/resume import-plan` |
-| Compose a multiline message | `/paste`, then `/send` or `/cancel` on its own line |
+| Model shortcuts | `/favorite fast` · `/use fast` |
+| Workspace | `/status` · `/doctor` · `/cwd` |
+| Local Git changes | `/diff` · `/diff staged` |
+| Planning and review | `/plan <task>` · `/review <focus>` |
+| Multiline prompts | `/paste`, then `/send` or `/cancel` |
+| Usage and history | `/context` · `/history 5` · `/usage` |
+| Chat controls | `/undo` · `/trim 3` · `/new` |
+| Saved chats | `/save draft` · `/sessions` · `/resume draft` |
+| Markdown export | `/export notes` |
 
-`/diff` shows tracked Git changes locally. It does not send them to a model. Unknown commands also stay local. Ctrl+C interrupts an active reply. `/retry` resends a prompt and can repeat tool actions or incur usage.
+**Save before switching models or folders.** Either change starts a fresh chat. To resume a saved chat, select its original model and folder first.
+
+## Providers
+
+**Codex and Antigravity** can inspect files and run commands. For text-only connections, paste the code you want reviewed. `/diff` never sends changes to a model.
+
+<details>
+<summary>Connection options, API keys, and model prefixes</summary>
+
+| Connection | Setup | Model prefix |
+| --- | --- | --- |
+| ChatGPT | Codex CLI and `/login` | `chatgpt_oauth:` |
+| Google | Antigravity CLI (`agy`) and `/login` | `google_oauth:` |
+| OpenRouter | `/login` or `OPENROUTER_API_KEY` | `openrouter:` |
+| OpenAI | `OPENAI_API_KEY` | `openai_api:` |
+| Gemini | `GEMINI_API_KEY` | `gemini_api:` |
+| Anthropic | `ANTHROPIC_API_KEY` | `anthropic_api:` |
+
+Set keys in your environment or a local `.env` beside `vela.py`. Keep them out of chat and Git. Use `/model provider:slug` to select a model directly. Bare names go to OpenRouter.
+
+</details>
 
 ## Permissions and privacy
 
-Vela starts in read-only mode. `/mode edit` requests workspace writes and `/mode ro` switches back. `/plan` and `/review` request read-only access for a single prompt.
+Vela starts in read-only mode. `/mode edit` requests write access and `/mode ro` switches back. Both `/plan` and `/review` request read-only access for one prompt.
 
-**Use trusted workspaces.** The provider tools enforce permissions. The Codex adapter suppresses approval requests and enables network access in edit mode. The Antigravity adapter skips permission prompts even in plan mode. Vela does not independently enforce those restrictions.
+> [!WARNING]
+> **Use trusted workspaces.** Vela relies on the provider to enforce permissions. Codex runs without approval prompts and has network access in edit mode. Antigravity skips permission prompts even in plan mode.
 
-Changing models or folders starts a fresh chat. Save first if you want to return to it. Vela keeps messages in memory until you save or export. Providers may retain their own history.
+Press **Ctrl+C** to interrupt a reply. `/retry` can repeat tool actions and incur charges. `/undo` removes a chat exchange and leaves files unchanged.
 
-Local files under `~/.vela-cli` are plain text. Snapshots in `sessions` require the original model and folder. Resuming replaces the current conversation and keeps your current permission mode. Markdown copies go in `exports` and model shortcuts in `favorites`. Use unique names with letters, digits, underscores and hyphens.
+<details>
+<summary>Where Vela stores your data</summary>
+
+Vela keeps chat in memory until you save or export it. Providers may retain their own history. Local files are plain text.
+
+The last model selection lives in `.vela_state.json` beside `vela.py`. Under `~/.vela-cli/`, Vela stores chats in `sessions/`, Markdown files in `exports/`, and model shortcuts in `favorites/`.
+
+Resuming a chat keeps your current permissions.
+
+</details>
 
 ## Development
 
-Run `python -m unittest discover -q` in the repository. Tests use temporary files, simulated providers and a local browser callback. See [DESIGN.md](DESIGN.md) for the code structure.
+See [how Vela works](DESIGN.md). Run `python -m unittest discover -q` to test locally with simulated providers.
+
+---
+
+*Vela* is Latin for “sails” and the name of a constellation in the southern sky.

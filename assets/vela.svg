@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-labelledby="title desc">
+  <title id="title">Vela</title>
+  <desc id="desc">An ivory wordmark and two wind-filled sails under a small gold star.</desc>
+  <rect width="1200" height="320" rx="18" fill="#0c192b"/>
+  <g fill="#faf6e9" transform="translate(96 93)">
+    <path d="M0 6H47V10L33 13L73 112L110 19Q113 12 92 10V6H134V10Q122 11 118 21L72 139H62L13 20Q10 11 0 10Z"/>
+    <path fill-rule="evenodd" d="M193 91H131C131 115 143 128 161 128Q179 128 190 111L194 114Q183 140 154 140C128 140 112 121 112 95C112 66 130 47 155 47C180 47 194 64 193 91ZM131 85H173C174 66 167 53 154 53C140 53 132 66 131 85Z"/>
+    <path d="M202 5L233 0V122Q233 133 246 133V137H202V133Q215 133 215 122V19Q215 10 202 10Z"/>
+    <path fill-rule="evenodd" d="M260 70C260 56 277 47 297 47C320 47 329 57 329 78V121Q329 135 341 127L343 131Q337 140 325 140Q313 140 311 126Q299 140 281 140Q256 140 256 117C256 96 277 91 311 83V75Q311 53 294 53Q281 53 277 61C287 77 260 84 260 70ZM311 89C287 95 275 101 275 115Q275 131 289 131Q302 131 311 119Z"/>
+  </g>
+  <g fill="none" stroke="#7098c7" stroke-width="1.25" opacity=".45">
+    <path d="M512 238C737 278 772 137 1200 202"/>
+    <path d="M568 252C776 266 857 146 1200 224"/>
+    <path d="M661 262C825 241 951 168 1200 248"/>
+  </g>
+  <path fill="#538dff" d="M885 44C856 119 765 198 680 234Q765 210 838 219C869 174 889 96 885 44Z"/>
+  <path fill="#faf6e9" d="M899 44C909 127 883 198 845 244Q949 209 1061 243C987 185 933 116 899 44Z"/>
+  <path fill="#f6bc63" d="M1045 51Q1047 76 1068 78Q1047 80 1045 105Q1043 80 1022 78Q1043 76 1045 51Z"/>
+  <g fill="#d2e2f9">
+    <circle cx="1010" cy="126" r="2.7"/>
+    <circle cx="1105" cy="113" r="2"/>
+    <circle cx="1086" cy="155" r="3"/>
+  </g>
+</svg>
