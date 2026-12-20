@@ -26,6 +26,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Run tests
+        env:
+          # Avoid Windows short paths such as RUNNER~1 in directory comparisons.
+          TMPDIR: ${{ runner.temp }}
         shell: bash
         run: |
           python -m unittest discover -q 2>&1 | sed -E 's/^(FAIL|ERROR|[A-Za-z]+Error): /::error::\1: /'
