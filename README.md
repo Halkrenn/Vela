@@ -30,6 +30,7 @@ Type `/` for all commands or `/help model` to search. To browse commands offline
 | Workspace | `/status` · `/doctor` · `/cwd` |
 | Local Git changes | `/diff` · `/diff staged` |
 | Planning and review | `/plan <task>` · `/review <focus>` |
+| Keep working on a task | `/persist <task>` · `/persist on` · `/persist off` · `/persist status` |
 | Multiline prompts | `/paste`, then `/send` or `/cancel` |
 | Usage and history | `/context` · `/history 5` · `/usage` |
 | Chat controls | `/undo` · `/trim 3` · `/new` |
@@ -37,6 +38,18 @@ Type `/` for all commands or `/help model` to search. To browse commands offline
 | Markdown export | `/export notes` |
 
 **Save before switching models or folders.** Either change starts a fresh chat. To resume a saved chat, select its original model and folder first.
+
+## Task persistence
+
+```text
+/persist Find the failing parser test, fix the cause, and rerun the suite.
+```
+
+Vela asks the selected model to work through the task and explain how it checked the result. If the model reports progress and explicitly asks for another step, Vela continues in the same folder and permission mode. Choose `/mode edit` first if you want a tool-enabled model to change files.
+
+Each task can use **up to six model calls**, including the first. Each call can incur charges. Press **Ctrl+C** to interrupt. Vela stops on a reported completion or blocker, a missing or repeated progress report, or a provider error. The model reports verification. Vela does not independently certify the result.
+
+Use `/persist on` for regular prompts and multiline messages in this chat. Check with `/persist status` or disable with `/persist off`. Starting a new chat, resuming a snapshot, or switching models or folders resets it. Planning, review and retry commands stay single-turn.
 
 ## Providers
 

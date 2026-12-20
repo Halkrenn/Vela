@@ -21,6 +21,7 @@ GROUPS = {
         "logout": ("[provider]", "Disconnect an account"),
     },
     "Workspace": {
+        "persist": ("[on|off|status|task]", "Continue a task for up to six turns"),
         "cwd": ("[folder]", "Show or change folder"),
         "mode": ("[ro|edit]", "Select the requested tool permissions"),
         "plan": ("task", "Ask for a plan in read-only mode"),
@@ -91,6 +92,7 @@ class Commands:
             output("Aliases: /clear = /new, /cd = /cwd, /quit = /exit. Use // for a literal slash.")
 
     def _reset_chat(self):
+        self.persist_enabled = False
         self.messages.clear()
         self.session_tokens = 0
         self.last_rate_limit_used_pct = None
@@ -160,7 +162,7 @@ class Commands:
         if not line:
             return True
         if not line.startswith("/") or line.startswith("//"):
-            return self._chat(line[1:] if line.startswith("//") else line)
+            return self._chat(line[1:] if line.startswith("//") else line, persist=self.persist_enabled)
         parts = line[1:].split(maxsplit=1)
         cmd = parts[0].lower() if parts else ""
         arg = parts[1] if len(parts) > 1 else ""
@@ -191,6 +193,16 @@ class Commands:
     def _command(self, cmd, arg):
         if cmd == "help":
             self.print_commands(self.out_fn, arg)
+        elif cmd == "persist":
+            control = arg.lower()
+            if control in ("on", "off"):
+                self.persist_enabled = control == "on"
+            elif control not in ("", "status"):
+                self._chat(arg, persist=True)
+                return
+            state = "on" if self.persist_enabled else "off"
+            self.out_fn(f"Persistence {state} for this chat. /persist <task> runs one task. "
+                        "Up to six model calls per task. Ctrl+C stops the run. Each call may incur charges.")
         elif cmd == "paste":
             self.out_fn("Enter text. Put /send or /cancel on its own line.")
             lines = []
@@ -201,7 +213,7 @@ class Commands:
                 if line == "/send":
                     text = "\n".join(lines)
                     if text.strip():
-                        self._chat(text)
+                        self._chat(text, persist=self.persist_enabled)
                     return
                 lines.append(line)
         elif cmd == "diff":

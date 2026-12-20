@@ -1632,9 +1632,7 @@ class CodexAppServerSession:
                         raise RuntimeError("Codex app-server terminated unexpectedly.")
                     continue
                 if msg.get("_eof"):
-                    if not chunks:
-                        raise RuntimeError("Codex app-server closed before finishing turn.")
-                    break
+                    raise RuntimeError("Codex app-server closed before finishing turn.")
                 method = str(msg.get("method") or "")
                 params = msg.get("params") or {}
                 if method == "turn/started":
@@ -1685,6 +1683,8 @@ class CodexAppServerSession:
                         err = t.get("error") or {}
                         err_msg = err.get("message") if isinstance(err, dict) else str(err)
                         raise RuntimeError(err_msg or "Codex turn failed.")
+                    if str(t.get("status") or "").lower() in {"interrupted", "cancelled", "canceled"}:
+                        raise RuntimeError("Codex turn interrupted.")
                     break
         except KeyboardInterrupt:
             self.interrupt_turn()
@@ -1759,6 +1759,7 @@ def _stream_google_oauth(
 
     threading.Thread(target=_pump, daemon=True).start()
     chunks: list[str] = []
+    failed = False
     tokens: int | None = None
     deadline = time.monotonic() + timeout_s
 
@@ -1784,6 +1785,8 @@ def _stream_google_oauth(
             if not isinstance(obj, dict):
                 continue
             evt = obj.get("event")
+            if evt == "error" or obj.get("error"):
+                failed = True
             if evt == "step_update":
                 su = obj.get("step_update") or {}
                 if su.get("step_type") in ("thinking", "thought"):
@@ -1794,6 +1797,8 @@ def _stream_google_oauth(
                     _emit_event(on_event, {"type": "delta", "text": td})
             elif evt == "result":
                 res_obj = obj.get("result") or {}
+                if res_obj.get("error") or res_obj.get("is_error"):
+                    failed = True
                 usage = res_obj.get("usage") or {}
                 if isinstance(usage, dict) and usage.get("total_tokens") is not None:
                     tokens = int(usage["total_tokens"])
@@ -1811,9 +1816,8 @@ def _stream_google_oauth(
 
     rc = proc.wait(timeout=10.0)
     reply = "".join(chunks).strip()
-    if rc != 0 and not reply:
-        err = ANSI_RE.sub("", proc.stderr.read() if proc.stderr else "").strip()
-        raise RuntimeError(err[:300] or f"agy exited with code {rc}")
+    if rc != 0 or failed:
+        raise RuntimeError(f"agy exited with code {rc}" if rc else "agy reported a failed turn.")
     return {"reply": reply, "tokens": tokens, "rate_limit_used_pct": None}
 
 
@@ -1846,10 +1850,11 @@ def _iter_sse_json(
                     except json.JSONDecodeError:
                         continue
                     if isinstance(obj, dict):
+                        if obj.get("error") or obj.get("type") == "error":
+                            raise RuntimeError("The provider reported a streaming error.")
                         yield obj
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:400]
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {body}") from exc
+        raise RuntimeError(f"HTTP {exc.code} from {urllib.parse.urlsplit(url).hostname}") from exc
 
 
 def _stream_sse_api(

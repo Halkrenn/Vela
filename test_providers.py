@@ -415,6 +415,63 @@ class TestStreaming(unittest.TestCase):
         self.assertEqual(tools, ["dir"])
         self.assertTrue(fake_proc.terminated)
 
+    def test_persist_reuses_codex_thread_without_replaying_history(self):
+        import vela
+        starts, turns = [], []
+        replies = iter(["Found failure\nVELA_CONTINUE", "Tests passed\nVELA_DONE", "Ordinary reply"])
+
+        def rpc(msg):
+            response = {"id": msg.get("id"), "result": {}}
+            if msg.get("method") == "thread/start":
+                starts.append(msg["params"])
+                response["result"] = {"thread": {"id": str(len(starts))}}
+            if msg.get("method") == "turn/start":
+                turns.append(msg["params"])
+                response["result"] = {"turn": {"id": str(len(turns))}}
+                return [response, {"method":"item/agentMessage/delta", "params":{"delta":next(replies)}},
+                        {"method":"turn/completed", "params":{"turn":{"status":"completed"}}}]
+            return [response] if "id" in msg else []
+
+        with (mock.patch.object(providers, "get_all_provider_statuses", return_value=[]),
+              mock.patch.object(providers, "find_codex_bin", return_value="fake"),
+              mock.patch("providers.subprocess.Popen", return_value=_FakePipePopen(rpc))):
+            session = vela.VelaSession(
+                initial_model="chatgpt_oauth:test", cwd=self.root, state_path=self.root / "state",
+                input_fn=mock.Mock(side_effect=["/persist Verify tests", "hello", "/exit"]),
+                out_fn=mock.Mock(), delta_fn=mock.Mock(), stream_tty=False)
+            session.run()
+        self.assertEqual([turn["threadId"] for turn in turns], ["1", "1", "2"])
+        self.assertNotIn("Found failure", turns[1]["input"][0]["text"])
+        self.assertEqual([s["developerInstructions"] for s in starts], [vela.TASK_PROMPT, vela.SYSTEM_PROMPT])
+        self.assertTrue(all(s["sandbox"] == "read-only" for s in starts))
+
+    def test_interrupted_codex_turn_discards_partial_reply(self):
+        for end in ({"_eof": True}, {"method": "turn/completed", "params": {"turn": {"status": "interrupted"}}}):
+            session = providers.CodexAppServerSession(cwd=self.root)
+            session._notifs.put({"method": "item/agentMessage/delta", "params": {"delta": "Step\nVELA_CONTINUE"}})
+            session._notifs.put(end)
+            with (mock.patch.object(session, "_ensure_thread", return_value="thread"),
+                  mock.patch.object(session, "_request", return_value={"turn": {"id": "1"}}),
+                  self.assertRaises(RuntimeError)):
+                session.run_turn("test", "check")
+
+    def test_partial_google_response_does_not_allow_continuation(self):
+        partial = {"event": "step_update", "step_update": {"text_delta": "Started\nVELA_CONTINUE"}}
+        proc = _FakePipePopen(lambda _: [], static_lines=[json.dumps(partial) + "\n"])
+        with (mock.patch.object(providers, "find_agy_bin", return_value="agy"),
+              mock.patch("providers.subprocess.Popen", return_value=proc),
+              mock.patch.object(proc, "wait", return_value=1),
+              self.assertRaises(RuntimeError)):
+            providers.stream_model_messages("google_oauth:test", [{"role":"user","content":"test"}],
+                                            self.env_path, cwd=self.root)
+
+    def test_stream_error_after_partial_text(self):
+        lines = [b'data: {"error":{"message":"provider failed"}}\n']
+        with mock.patch("providers.urllib.request.urlopen") as request:
+            request.return_value.__enter__.return_value = lines
+            with self.assertRaises(RuntimeError):
+                list(providers._iter_sse_json("https://example.invalid", headers={}, payload={}))
+
     def test_google_oauth_streams_step_update_deltas(self) -> None:
         lines = [
             json.dumps({"event": "step_update", "step_update": {"state": "ACTIVE", "step_type": "agent_response", "text_delta": "Hi "}}) + "\n",
