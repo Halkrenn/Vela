@@ -26,11 +26,13 @@ class TestVelaSession(unittest.TestCase):
         sess = vela.VelaSession(
             env_path=self.env_path,
             state_path=self.state_path,
+            data_dir=Path(self.tmp.name) / "data",
             initial_model=initial_model,
             input_fn=lambda _p="": next(in_iter),
             secret_fn=lambda _p="": next(sec_iter),
             out_fn=lambda msg="": outputs.append(str(msg)),
         )
+        self.addCleanup(sess.close)
         return sess, outputs
 
     def test_startup_and_chat_without_any_credentials(self) -> None:
@@ -177,11 +179,13 @@ class TestVelaSession(unittest.TestCase):
             sess = vela.VelaSession(
                 env_path=env_path,
                 state_path=state_path,
+                data_dir=root / "data",
                 initial_model="chatgpt_oauth:gpt-6.3-astra",
                 cwd=root,
                 out_fn=outputs.append,
                 delta_fn=chunks.append,
             )
+            self.addCleanup(sess.close)
 
             def fake_stream(model, msgs, env_p, **kwargs):
                 cb = kwargs["on_event"]
@@ -225,22 +229,22 @@ class TestVelaSession(unittest.TestCase):
             sess = vela.VelaSession(
                 env_path=env_path,
                 state_path=state_path,
+                data_dir=root / "data",
                 initial_model="chatgpt_oauth:gpt-6.3-astra",
                 cwd=root,
                 out_fn=outputs.append,
                 delta_fn=lambda _s: None,
             )
+            self.addCleanup(sess.close)
 
             sess.handle_line(f"/cwd {sub}")
             self.assertEqual(sess.cwd, sub)
             sess.handle_line("/cwd C:\\does_not_exist_99999")
             self.assertEqual(sess.cwd, sub)
 
-            self.assertEqual(sess.sandbox, "read-only")
+            self.assertFalse(hasattr(sess, "sandbox"))
             sess.handle_line("/mode edit")
-            self.assertEqual(sess.sandbox, "workspace-write")
-            sess.handle_line("/mode ro")
-            self.assertEqual(sess.sandbox, "read-only")
+            self.assertIn("Unknown command", "\n".join(outputs))
 
             with mock.patch.object(vela.providers, "stream_model_messages", side_effect=KeyboardInterrupt):
                 keep = sess.handle_line("long prompt")

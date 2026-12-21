@@ -21,18 +21,16 @@ GROUPS = {
         "logout": ("[provider]", "Disconnect an account"),
     },
     "Workspace": {
-        "persist": ("[on|off|status|task]", "Continue a task for up to six turns"),
         "cwd": ("[folder]", "Show or change folder"),
-        "mode": ("[ro|edit]", "Select the requested tool permissions"),
-        "plan": ("task", "Ask for a plan in read-only mode"),
-        "review": ("focus", "Ask for a read-only review"),
+        "plan": ("task", "Ask for a plan before editing"),
+        "review": ("focus", "Ask for a code review"),
         "diff": ("[staged]", "Inspect local Git changes without sending them"),
         "status": ("", "Refresh account and workspace details"),
         "doctor": ("", "Check local programs without contacting providers"),
     },
     "Conversation": {
         "context": ("", "Show chat size and tool access"),
-        "usage": ("", "Show reported session tokens and quota"),
+        "usage": ("", "Show reported session tokens, cost and quota"),
         "history": ("[count]", "Show recent turns, default 5"),
         "paste": ("", "Compose multiple lines until /send or /cancel"),
         "retry": ("", "Resend the last prompt and replace its reply"),
@@ -48,8 +46,7 @@ GROUPS = {
     },
 }
 COMMANDS = {key: value for group in GROUPS.values() for key, value in group.items()}
-ALIASES = {"": "help", "?": "help", "clear": "new", "quit": "exit", "cd": "cwd",
-           "permissions": "mode"}
+ALIASES = {"": "help", "?": "help", "clear": "new", "quit": "exit", "cd": "cwd"}
 PREFIXES = {
     "plan": "Plan only. Do not change files. Explain steps, risks and verification for: ",
     "review": "Review only. Do not change files. Report concrete issues with evidence and tests for: ",
@@ -92,10 +89,13 @@ class Commands:
             output("Aliases: /clear = /new, /cd = /cwd, /quit = /exit. Use // for a literal slash.")
 
     def _reset_chat(self):
-        self.persist_enabled = False
         self.messages.clear()
+        self.turn_count = 0
         self.session_tokens = 0
+        self.session_usd = 0.0
+        self.last_turn_stats = None
         self.last_rate_limit_used_pct = None
+        self._remove_transcript()
         if self.codex_session:
             self.codex_session.reset_thread()
 
@@ -152,7 +152,8 @@ class Commands:
                     raise ValueError("Invalid conversation.")
                 self._reset_chat()
                 self.messages = messages
-                self.out_fn(f"Restored {len(messages)//2} turns. Mode unchanged.")
+                self._sync_transcript()
+                self.out_fn(f"Restored {len(messages)//2} turns.")
                 return
             write_new(path, json.dumps(dict(model=self.model, cwd=str(self.cwd), messages=self.messages)))
         self.out_fn(f"Saved locally: {path}")
@@ -162,7 +163,7 @@ class Commands:
         if not line:
             return True
         if not line.startswith("/") or line.startswith("//"):
-            return self._chat(line[1:] if line.startswith("//") else line, persist=self.persist_enabled)
+            return self._chat(line[1:] if line.startswith("//") else line)
         parts = line[1:].split(maxsplit=1)
         cmd = parts[0].lower() if parts else ""
         arg = parts[1] if len(parts) > 1 else ""
@@ -193,16 +194,6 @@ class Commands:
     def _command(self, cmd, arg):
         if cmd == "help":
             self.print_commands(self.out_fn, arg)
-        elif cmd == "persist":
-            control = arg.lower()
-            if control in ("on", "off"):
-                self.persist_enabled = control == "on"
-            elif control not in ("", "status"):
-                self._chat(arg, persist=True)
-                return
-            state = "on" if self.persist_enabled else "off"
-            self.out_fn(f"Persistence {state} for this chat. /persist <task> runs one task. "
-                        "Up to six model calls per task. Ctrl+C stops the run. Each call may incur charges.")
         elif cmd == "paste":
             self.out_fn("Enter text. Put /send or /cancel on its own line.")
             lines = []
@@ -213,7 +204,7 @@ class Commands:
                 if line == "/send":
                     text = "\n".join(lines)
                     if text.strip():
-                        self._chat(text, persist=self.persist_enabled)
+                        self._chat(text)
                     return
                 lines.append(line)
         elif cmd == "diff":
@@ -243,20 +234,7 @@ class Commands:
                 if target != self.cwd:
                     self._switch_context()
                     self.cwd = target
-                    if self.sandbox != "read-only":
-                        self.sandbox = "read-only"
-                        self.out_fn("New workspace opened read-only. Use /mode edit to allow changes here.")
             self.out_fn(f"Workspace: {self.cwd}")
-        elif cmd == "mode":
-            if arg:
-                modes = {"ro":"read-only", "read-only":"read-only", "edit":"workspace-write",
-                         "write":"workspace-write", "workspace-write":"workspace-write"}
-                if arg.lower() not in modes:
-                    raise ValueError("Usage: /mode ro|edit")
-                self.sandbox = modes[arg.lower()]
-                if self.codex_session:
-                    self.codex_session.set_context(sandbox=self.sandbox)
-            self.out_fn(f"Mode: {self.sandbox} | Workspace: {self.cwd}")
         elif cmd == "model":
             if arg:
                 self._set_model(arg)
@@ -275,11 +253,11 @@ class Commands:
                 self.out_fn(f"{key}: {finder() or 'not found'}")
         elif cmd == "context":
             size = sum(len(m["content"]) for m in self.messages)
-            tools = self.sandbox if self.model.startswith(("chatgpt_oauth:", "google_oauth:")) else "text only"
-            self.out_fn(f"{len(self.messages)//2} turns | {size:,} characters | Tools: {tools}")
+            self.out_fn(f"{len(self.messages)//2} turns | {size:,} characters | Tools: bash (yolo)")
             self.out_fn(f"{self.model or '(none)'} | {self.cwd}")
         elif cmd == "usage":
-            self.out_fn(f"Reported tokens: {self.session_tokens:,}")
+            cost = f" | ${self.session_usd:.4f}" if self.session_usd else ""
+            self.out_fn(f"Reported tokens: {self.session_tokens:,}{cost}")
             if self.last_rate_limit_used_pct is not None:
                 self.out_fn(f"Last reported quota used: {self.last_rate_limit_used_pct}%")
         elif cmd in PREFIXES:
@@ -306,9 +284,15 @@ class Commands:
                 finally:
                     if len(self.messages) == length:
                         self.messages.extend(previous)
+                        if self.messages:
+                            self._sync_transcript()
                 return
             if cmd == "undo":
                 del self.messages[-2:]
             else:
                 self.messages = self.messages[-2*count:]
+            if self.messages:
+                self._sync_transcript()
+            else:
+                self._remove_transcript()
             self.out_fn(f"{len(self.messages)//2} turns kept. Files unchanged.")

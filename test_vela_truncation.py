@@ -174,16 +174,23 @@ class SseStreamingTests(unittest.TestCase):
 
 class SessionTurnWarningTests(unittest.TestCase):
     def _make_session(self, out_lines: list[str]) -> vela.VelaSession:
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
         with mock.patch.object(providers, "get_all_provider_statuses", return_value=[{"id": "google_oauth", "label": "Google", "authenticated": True}]):
-            return vela.VelaSession(
+            sess = vela.VelaSession(
                 env_path=Path("nonexistent.env"),
                 state_path=Path("nonexistent_state.json"),
+                data_dir=Path(tmp.name) / "data",
                 initial_model="google_oauth:gemini-helium-high",
                 input_fn=lambda _: "",
                 out_fn=out_lines.append,
                 delta_fn=lambda _: None,
                 stream_tty=False,
             )
+            self.addCleanup(sess.close)
+            return sess
 
     def test_empty_reply_prints_warning_alongside_token_meter(self) -> None:
         out_lines: list[str] = []
@@ -202,7 +209,7 @@ class SessionTurnWarningTests(unittest.TestCase):
             "warning": "Model spent output thinking without final text.",
         }
         with mock.patch.object(providers, "stream_model_messages", return_value=fake_res):
-            sess._turn("explain this", "read-only", vela.SYSTEM_PROMPT)
+            sess._turn("explain this")
 
         joined = "\n".join(out_lines)
         self.assertIn("900 tok", joined)
@@ -227,7 +234,7 @@ class SessionTurnWarningTests(unittest.TestCase):
             "warning": "",
         }
         with mock.patch.object(providers, "stream_model_messages", return_value=fake_res):
-            sess._turn("write essay", "read-only", vela.SYSTEM_PROMPT)
+            sess._turn("write essay")
 
         joined = "\n".join(out_lines)
         self.assertIn("[warning]", joined)

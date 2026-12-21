@@ -599,3 +599,216 @@ class OAuthYoloTests(unittest.TestCase):
         self.assertIn("--dangerously-skip-permissions", agy_cmd)
         self.assertNotIn("--mode", agy_cmd)
         self.assertNotIn("plan", agy_cmd)
+
+
+class FreehandSessionTests(unittest.TestCase):
+    def _make_session(self, root: Path, model: str = "openai_api:gpt-test", out_lines: list[str] | None = None):
+        import vela
+
+        lines = out_lines if out_lines is not None else []
+        with mock.patch.object(providers, "get_all_provider_statuses", return_value=[]):
+            sess = vela.VelaSession(
+                env_path=root / ".env",
+                state_path=root / "state.json",
+                data_dir=root / "data",
+                cwd=root,
+                initial_model=model,
+                input_fn=lambda _p="": "",
+                out_fn=lines.append,
+                delta_fn=lambda _s: None,
+                stream_tty=False,
+            )
+        self.addCleanup(sess.close)
+        return sess, lines
+
+    def test_build_freehand_prompt_content_and_length(self) -> None:
+        import vela
+
+        cwd = Path("/tmp/demo-workspace")
+        tpath = Path("/tmp/vela-data/runtime/transcript-1-2.json")
+        prompt = vela.build_freehand_prompt(cwd, tpath)
+        words = prompt.split()
+        self.assertGreaterEqual(len(words), 80)
+        self.assertLessEqual(len(words), 230)
+        self.assertIn(str(cwd), prompt)
+        self.assertIn(str(tpath), prompt)
+        self.assertIn("bash", prompt)
+        self.assertIn("timeout_seconds", prompt)
+        self.assertIn("Nothing else is decided for you", prompt)
+        for marker in ("VELA_DONE", "VELA_CONTINUE", "VELA_BLOCKED"):
+            self.assertNotIn(marker, prompt)
+
+    def test_transcript_lifecycle_sync_reload_undo_trim_new_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sess, _ = self._make_session(root)
+            self.assertEqual(sess.transcript_path.parent, root / "data" / "runtime")
+            self.assertFalse(sess.data_dir.exists())
+
+            sess.handle_line("/doctor")
+            self.assertFalse(sess.data_dir.exists())
+
+            # Turn 1 creates transcript_path before calling provider, and syncs returned transcript_messages.
+            pruned = [{"role": "user", "content": "compact summary"}]
+            saw_during_turn = {}
+
+            def _fake_turn1(model, msgs, env_p, **kwargs):
+                saw_during_turn["exists"] = sess.transcript_path.exists()
+                saw_during_turn["arg"] = kwargs.get("transcript_path")
+                return {"reply": "ack", "tokens": 20, "input_tokens": 15, "output_tokens": 5, "transcript_messages": pruned}
+
+            sess.codex_session = mock.Mock()
+            with mock.patch.object(providers, "stream_model_messages", side_effect=_fake_turn1):
+                sess.handle_line("first long prompt")
+            self.assertTrue(saw_during_turn["exists"])
+            self.assertEqual(saw_during_turn["arg"], sess.transcript_path)
+            self.assertEqual(sess.messages, [*pruned, {"role": "assistant", "content": "ack"}])
+            sess.codex_session.reset_thread.assert_called()
+            self.assertEqual(json.loads(sess.transcript_path.read_text(encoding="utf-8")), sess.messages)
+
+            # Turn 2 edits transcript_path directly on disk (no transcript_messages key).
+            sess.codex_session.reset_thread.reset_mock()
+            disk_edit = [{"role": "user", "content": "disk-rewritten"}]
+
+            def _fake_turn2(model, msgs, env_p, **kwargs):
+                sess.transcript_path.write_text(json.dumps(disk_edit), encoding="utf-8")
+                return {"reply": "reloaded"}
+
+            with mock.patch.object(providers, "stream_model_messages", side_effect=_fake_turn2):
+                sess.handle_line("second prompt")
+            self.assertEqual(sess.messages, [*disk_edit, {"role": "assistant", "content": "reloaded"}])
+            sess.codex_session.reset_thread.assert_called()
+            self.assertEqual(json.loads(sess.transcript_path.read_text(encoding="utf-8")), sess.messages)
+
+            # Corrupt edit on disk is ignored and restored.
+            sess.codex_session.reset_thread.reset_mock()
+            before_corrupt = list(sess.messages)
+
+            def _fake_corrupt(model, msgs, env_p, **kwargs):
+                sess.transcript_path.write_text("{broken", encoding="utf-8")
+                return {"reply": "safe"}
+
+            with mock.patch.object(providers, "stream_model_messages", side_effect=_fake_corrupt):
+                sess.handle_line("third prompt")
+            self.assertEqual(sess.messages, [*before_corrupt, {"role": "user", "content": "third prompt"}, {"role": "assistant", "content": "safe"}])
+            sess.codex_session.reset_thread.assert_not_called()
+            self.assertEqual(json.loads(sess.transcript_path.read_text(encoding="utf-8")), sess.messages)
+
+            # /trim and /undo keep transcript_path synchronized.
+            sess.handle_line("/trim 1")
+            self.assertEqual(len(sess.messages), 2)
+            self.assertEqual(json.loads(sess.transcript_path.read_text(encoding="utf-8")), sess.messages)
+            sess.handle_line("/undo")
+            self.assertEqual(sess.messages, [])
+            self.assertFalse(sess.transcript_path.exists())
+
+            # /new and close() delete transcript_path.
+            with mock.patch.object(providers, "stream_model_messages", return_value={"reply": "hi"}):
+                sess.handle_line("again")
+            self.assertTrue(sess.transcript_path.exists())
+            sess.handle_line("/new")
+            self.assertFalse(sess.transcript_path.exists())
+
+            with mock.patch.object(providers, "stream_model_messages", return_value={"reply": "hi"}):
+                sess.handle_line("closing soon")
+            self.assertTrue(sess.transcript_path.exists())
+            sess.close()
+            self.assertFalse(sess.transcript_path.exists())
+
+    def test_runtime_meter_fed_on_turn_two_and_rendered_with_io_breakdown(self) -> None:
+        import vela
+
+        meter_text = vela.format_runtime_meter(
+            turn=2,
+            context_chars=1234,
+            last_tokens=13974,
+            last_in=13950,
+            last_out=24,
+            session_tokens=13974,
+            session_usd=0.0125,
+            last_elapsed_s=1.4,
+        )
+        self.assertIn("13,974 tok (13,950 in / 24 out)", meter_text)
+        self.assertIn("1,234", meter_text)
+        self.assertIn("turn=2", meter_text)
+
+        # API model: meter appended to system_prompt on turn 2.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api_sess, out = self._make_session(root, model="openrouter:demo/model")
+            res1 = {
+                "reply": "first reply",
+                "tokens": 13974,
+                "input_tokens": 13950,
+                "output_tokens": 24,
+                "usd": 0.0125,
+                "elapsed_ms": 1400,
+            }
+            with mock.patch.object(providers, "stream_model_messages", side_effect=[res1, {"reply": "second reply", "tokens": 50}]) as m_stream:
+                api_sess.handle_line("one")
+                api_sess.handle_line("two")
+
+            self.assertIn("13,974 tok (13,950 in / 24 out)", "\n".join(out))
+            self.assertNotIn("[runtime:", m_stream.call_args_list[0].kwargs["system_prompt"])
+            self.assertIn("13,974 tok (13,950 in / 24 out)", m_stream.call_args_list[1].kwargs["system_prompt"])
+            self.assertEqual(m_stream.call_args_list[1].args[1][-1]["content"], "two")
+            self.assertAlmostEqual(api_sess.session_usd, 0.0125)
+            self.assertEqual(api_sess.turn_count, 2)
+
+        # Codex model: baseInstructions stays stable; meter prepended to turn-2 user input.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cx_sess, _ = self._make_session(root, model="chatgpt_oauth:gpt-test")
+            res1 = {
+                "reply": "codex one",
+                "tokens": 13974,
+                "input_tokens": 13950,
+                "output_tokens": 24,
+                "elapsed_ms": 800,
+            }
+            with mock.patch.object(providers, "stream_model_messages", side_effect=[res1, {"reply": "codex two"}]) as m_stream:
+                cx_sess.handle_line("alpha")
+                cx_sess.handle_line("beta")
+
+            sys1 = m_stream.call_args_list[0].kwargs["system_prompt"]
+            sys2 = m_stream.call_args_list[1].kwargs["system_prompt"]
+            self.assertEqual(sys1, sys2)
+            self.assertNotIn("[runtime:", sys2)
+            turn2_user = m_stream.call_args_list[1].args[1][-1]["content"]
+            self.assertIn("13,974 tok (13,950 in / 24 out)", turn2_user)
+            self.assertTrue(turn2_user.endswith("beta"))
+            # Session history stays clean without meter prefix.
+            self.assertEqual(cx_sess.messages[2]["content"], "beta")
+
+    def test_commands_removed_and_plan_review_cwd_behavior(self) -> None:
+        import re
+        import sys
+        from vela_commands import COMMANDS, PREFIXES
+
+        self.assertNotIn("mode", COMMANDS)
+        self.assertNotIn("persist", COMMANDS)
+
+        out = subprocess.check_output(
+            [sys.executable, "vela.py", "--commands"],
+            cwd=Path(__file__).resolve().parent,
+            text=True,
+        )
+        self.assertIsNone(re.search(r"(?m)^\s*/mode\b", out))
+        self.assertIsNone(re.search(r"(?m)^\s*/persist\b", out))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            other = root / "other"
+            other.mkdir()
+            sess, lines = self._make_session(root)
+            with mock.patch.object(providers, "stream_model_messages", return_value={"reply": "ok"}) as m_stream:
+                sess.handle_line("/plan ship it")
+                sess.handle_line("/review diff")
+                sess.handle_line(f"/cwd {other}")
+
+            self.assertTrue(m_stream.call_args_list[0].args[1][0]["content"].startswith(PREFIXES["plan"]))
+            self.assertTrue(m_stream.call_args_list[1].args[1][-1]["content"].startswith(PREFIXES["review"]))
+            self.assertNotIn("sandbox", m_stream.call_args_list[0].kwargs)
+            self.assertNotIn("sandbox", m_stream.call_args_list[1].kwargs)
+            self.assertEqual(sess.cwd, other.resolve())
+            self.assertNotIn("read-only", "\n".join(lines).lower())

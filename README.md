@@ -40,7 +40,6 @@ For full help, enter `/` on its own or use `/help model` to search. To browse co
 | Workspace | `/status` · `/doctor` · `/cwd` |
 | Local Git changes | `/diff` · `/diff staged` |
 | Planning and review | `/plan <task>` · `/review <focus>` |
-| Keep working on a task | `/persist <task>` · `/persist on` · `/persist off` · `/persist status` |
 | Multiline prompts | `/paste`, then `/send` or `/cancel` |
 | Usage and history | `/context` · `/history 5` · `/usage` |
 | Chat controls | `/undo` · `/trim 3` · `/new` |
@@ -49,21 +48,24 @@ For full help, enter `/` on its own or use `/help model` to search. To browse co
 
 **Save before switching models or folders.** Either change starts a fresh chat. To resume a saved chat, select its original model and folder first.
 
-## Task persistence
+## Freehand always-YOLO harness
 
-```text
-/persist Find the failing parser test, fix the cause, and rerun the suite.
-```
+Vela gives the active model a minimal Freehand + Pi environment with direct shell access in the session workspace:
 
-Vela asks the selected model to work through the task and explain how it checked the result. If the model reports progress and explicitly asks for another step, Vela continues in the same folder and permission mode. Choose `/mode edit` first if you want a tool-enabled model to change files.
+- **API providers** (OpenRouter, OpenAI, Gemini, Anthropic) run a streaming multi-round `bash` tool loop with caller-chosen `timeout_seconds` (`1`–`86400`, default `120`).
+- **ChatGPT OAuth (Codex)** runs `codex app-server` with `danger-full-access`, `approvalPolicy: "never"`, and minimal `baseInstructions`.
+- **Google OAuth (Antigravity / `agy`)** runs with `--dangerously-skip-permissions` and the minimal `vela-freehand` shell-only agent.
 
-Each task can use **up to six model calls**, including the first. Each call can incur charges. Press **Ctrl+C** to interrupt. Vela stops on a reported completion or blocker, a missing or repeated progress report, or a provider error. The model reports verification. Vela does not independently certify the result.
+`/plan <task>` and `/review <focus>` prepend advisory instructions asking the model not to modify files; they do not restrict tool capabilities. `/diff` stays strictly local and never sends changes to a model.
 
-Use `/persist on` for regular prompts and multiline messages in this chat. Check with `/persist status` or disable with `/persist off`. Starting a new chat, resuming a snapshot, or switching models or folders resets it. Planning, review and retry commands stay single-turn.
+> [!WARNING]
+> **Use trusted workspaces.** Vela runs always-YOLO with no `/mode` or confirmation gates. Models can inspect, modify, and execute commands directly in the session folder.
+
+During an active chat, Vela keeps a live transcript file at `~/.vela-cli/runtime/transcript-<pid>-<id>.json` (never inside your project). The model may read, trim, or rewrite it to manage its own context; Vela ignores invalid edits and deletes the file on `/new` or exit. After turn 1, Vela also reports a compact runtime meter (`turn`, `context_chars`, `last` token `in / out` breakdown, session tokens/cost, and elapsed time) to the model and prints the same `(X in / Y out)` breakdown in the terminal.
+
+Press **Ctrl+C** to interrupt a reply. `/retry` can repeat tool actions and incur charges. `/undo` removes a chat exchange and leaves files unchanged.
 
 ## Providers
-
-**Codex and Antigravity** can inspect files and run commands. For text-only connections, paste the code you want reviewed. `/diff` never sends changes to a model.
 
 <details>
 <summary>Connection options, API keys, and model prefixes</summary>
@@ -81,27 +83,12 @@ Set keys in your environment or a local `.env` beside `vela.py`. Keep them out o
 
 </details>
 
-## Permissions and privacy
-
-Vela starts read-only by default. Check the project folder with `/cwd` before you enable edits. Use `/mode edit` to allow workspace changes, `/mode ro` to switch back, or `/mode` to check. Changing folders resets the mode to read-only. Both `/plan` and `/review` request read-only access for one prompt.
-
-> [!WARNING]
-> **Use trusted workspaces.** Edit mode lets a tool change files and run commands inside its allowed workspace without asking about each change. The provider enforces those limits.
-
-In an interactive Codex session, edit mode lets Codex request additional permissions. Review the action and its scope, then type `yes` to approve or press Enter to decline. Vela declines requests in read-only mode and when input is redirected. Vela does not force network access on.
-
-Antigravity runs with its sandbox enabled. Vela cannot relay its permission prompts, so actions that need extra permission may stop. Text-only providers cannot edit local files.
-
-Press **Ctrl+C** to interrupt a reply. `/retry` can repeat tool actions and incur charges. `/undo` removes a chat exchange and leaves files unchanged.
-
 <details>
 <summary>Where Vela stores your data</summary>
 
-Vela keeps chat in memory until you save or export it. Providers may retain their own history. Local files are plain text.
+Vela keeps chat in memory until you save or export it. Active turns temporarily write `~/.vela-cli/runtime/transcript-<pid>-<id>.json` and delete it on `/new` or exit. Providers may retain their own history. Local files are plain text.
 
-The last model selection lives in `.vela_state.json` beside `vela.py`. Under `~/.vela-cli/`, Vela stores chats in `sessions/`, Markdown files in `exports/`, and model shortcuts in `favorites/`.
-
-Resuming a chat keeps your current permissions.
+The last model selection lives in `.vela_state.json` beside `vela.py`. Under `~/.vela-cli/`, Vela stores chats in `sessions/`, Markdown files in `exports/`, model shortcuts in `favorites/`, and temporary live transcripts in `runtime/`.
 
 </details>
 

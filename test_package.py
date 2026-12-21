@@ -29,7 +29,9 @@ class PackageTests(unittest.TestCase):
             result = subprocess.check_output(
                 [sys.executable, "-B", "-I", "vela.py", "--commands"], cwd=dest
             )
-            self.assertIn(b"/mode", result)
+            self.assertIn(b"/models", result)
+            self.assertNotIn(b"/mode ", result)
+            self.assertNotIn(b"/persist ", result)
             subprocess.run(
                 [
                     sys.executable,

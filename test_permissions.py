@@ -20,16 +20,18 @@ class PermissionTests(unittest.TestCase):
             )
         self.addCleanup(self.s.close)
 
-    def test_scope(self):
+    def test_always_yolo_session_without_sandbox_or_confirm(self):
         s = self.s
-        self.assertEqual(s.sandbox, "read-only")
-        s.handle_line("/mode edit")
-        self.assertEqual(s.sandbox, "workspace-write")
+        self.assertFalse(hasattr(s, "sandbox"))
+        self.assertFalse(hasattr(s, "persist_enabled"))
+        parent = vela.CLI_DIR.parent
         s.handle_line("/cwd ..")
-        self.assertEqual(s.sandbox, "read-only")
-        s.handle_line("/mode edit")
-        s.handle_line("/mode ro")
-        self.assertEqual(s.sandbox, "read-only")
+        self.assertEqual(s.cwd, parent)
+        self.assertFalse(hasattr(s, "sandbox"))
+        with patch.object(providers, "stream_model_messages", return_value={"reply": "ok"}) as m_stream:
+            s.handle_line("/review example")
+        self.assertNotIn("sandbox", m_stream.call_args.kwargs)
+        self.assertFalse(hasattr(s.codex_session, "confirm"))
 
     def test_google_uses_dangerously_skip_permissions_without_sandbox(self):
         import tempfile
@@ -82,15 +84,15 @@ class PermissionTests(unittest.TestCase):
             self.assertEqual(send.call_args.args[0]["error"]["code"], -32601)
             session.confirm.assert_not_called()
 
-    def test_redirected_input_cannot_approve(self):
+    def test_redirected_input_uses_yolo_without_confirm(self):
         self.s.input_fn = input
-        self.s.handle_line("/mode edit")
         with (
             patch("sys.stdin.isatty", return_value=False),
-            patch.object(providers, "stream_model_messages", return_value={"reply": "ok"}),
+            patch.object(providers, "stream_model_messages", return_value={"reply": "ok"}) as m_stream,
         ):
             self.s.handle_line("hello")
-        self.assertIsNone(self.s.codex_session.confirm)
+        self.assertNotIn("sandbox", m_stream.call_args.kwargs)
+        self.assertFalse(hasattr(self.s.codex_session, "confirm"))
 
     def test_requests(self):
         starts, answers = [], []
@@ -134,7 +136,6 @@ class PermissionTests(unittest.TestCase):
             patch.object(providers, "find_codex_bin", return_value="fake"),
             patch.object(providers.subprocess, "Popen", return_value=_FakePipePopen(rpc)) as popen,
         ):
-            self.s.handle_line("/mode edit")
             self.s.handle_line("hello")
             self.s.handle_line("/review example")
         self.assertEqual(len(starts), 1)

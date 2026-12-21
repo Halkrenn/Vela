@@ -135,9 +135,8 @@ class Footer:
             label = account_text(pid, data)
             if not data and self.worker and self.worker.is_alive():
                 label = label.replace("usage unavailable", "checking usage…")
-        mode = "  ·  " + s.sandbox if pid.endswith("_oauth") else ""
         tokens = f"  ·  {s.session_tokens:,} tokens" if s.session_tokens else ""
-        return label + ("  ·  persist" if s.persist_enabled else "") + mode + "  ·  " + slug + tokens
+        return label + "  ·  " + slug + tokens
 
 
 class Editor:

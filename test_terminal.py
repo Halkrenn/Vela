@@ -73,8 +73,6 @@ class TerminalTests(unittest.TestCase):
             env_path=None,
             session_tokens=0,
             last_rate_limit_used_pct=None,
-            sandbox="read-only",
-            persist_enabled=False,
         )
         with (
             patch.object(
@@ -98,8 +96,6 @@ class TerminalTests(unittest.TestCase):
             model="",
             statuses=[],
             session_tokens=0,
-            persist_enabled=False,
-            sandbox="read-only",
             last_rate_limit_used_pct=None,
         )
         t = ui.Terminal(s)
@@ -126,8 +122,6 @@ class TerminalTests(unittest.TestCase):
             env_path=None,
             session_tokens=0,
             last_rate_limit_used_pct=None,
-            sandbox="read-only",
-            persist_enabled=False,
         )
 
         def delayed(_):
@@ -152,11 +146,14 @@ class TerminalTests(unittest.TestCase):
 
     def test_stream_and_picker(self):
         import io
+        import tempfile
+        from pathlib import Path
 
         import vela
 
         events = [list("hello") + ["enter"], ["/", "up", "enter"]]
         with (
+            tempfile.TemporaryDirectory() as tmp,
             patch.object(providers, "get_all_provider_statuses", return_value=[]),
             patch.object(
                 providers, "stream_model_messages", return_value={"reply": "Hello there", "tokens": 12}
@@ -164,8 +161,11 @@ class TerminalTests(unittest.TestCase):
             patch.object(ui, "keys", side_effect=lambda: (k for k in events.pop(0))),
             patch.object(ui.sys, "stdout", new_callable=io.StringIO) as output,
         ):
-            s = vela.VelaSession(initial_model="openai_api:demo", stream_tty=True)
-            ui.Terminal(s).run()
+            s = vela.VelaSession(initial_model="openai_api:demo", data_dir=Path(tmp) / "data", stream_tty=True)
+            try:
+                ui.Terminal(s).run()
+            finally:
+                s.close()
             rendered = output.getvalue()
             self.assertIn("Hello there", rendered)
             self.assertIn("/exit", rendered)

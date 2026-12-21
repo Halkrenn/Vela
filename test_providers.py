@@ -415,10 +415,10 @@ class TestStreaming(unittest.TestCase):
         self.assertEqual(tools, ["dir"])
         self.assertTrue(fake_proc.terminated)
 
-    def test_persist_reuses_codex_thread_without_replaying_history(self):
+    def test_freehand_reuses_codex_thread_with_stable_base_instructions(self):
         import vela
         starts, turns = [], []
-        replies = iter(["Found failure\nVELA_CONTINUE", "Tests passed\nVELA_DONE", "Ordinary reply"])
+        replies = iter(["First answer", "Second answer", "Fresh reply"])
 
         def rpc(msg):
             response = {"id": msg.get("id"), "result": {}}
@@ -428,8 +428,12 @@ class TestStreaming(unittest.TestCase):
             if msg.get("method") == "turn/start":
                 turns.append(msg["params"])
                 response["result"] = {"turn": {"id": str(len(turns))}}
-                return [response, {"method":"item/agentMessage/delta", "params":{"delta":next(replies)}},
-                        {"method":"turn/completed", "params":{"turn":{"status":"completed"}}}]
+                return [
+                    response,
+                    {"method": "item/agentMessage/delta", "params": {"delta": next(replies)}},
+                    {"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"total": {"totalTokens": 100, "inputTokens": 80, "outputTokens": 20}}}},
+                    {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
+                ]
             return [response] if "id" in msg else []
 
         with (mock.patch.object(providers, "get_all_provider_statuses", return_value=[]),
@@ -437,12 +441,16 @@ class TestStreaming(unittest.TestCase):
               mock.patch("providers.subprocess.Popen", return_value=_FakePipePopen(rpc))):
             session = vela.VelaSession(
                 initial_model="chatgpt_oauth:test", cwd=self.root, state_path=self.root / "state",
-                input_fn=mock.Mock(side_effect=["/persist Verify tests", "hello", "/exit"]),
+                data_dir=self.root / "data",
+                input_fn=mock.Mock(side_effect=["first question", "follow up", "/new", "hello", "/exit"]),
                 out_fn=mock.Mock(), delta_fn=mock.Mock(), stream_tty=False)
             session.run()
+        expected_prompt = vela.build_freehand_prompt(session.cwd, session.transcript_path)
         self.assertEqual([turn["threadId"] for turn in turns], ["1", "1", "2"])
-        self.assertNotIn("Found failure", turns[1]["input"][0]["text"])
-        self.assertEqual([s["baseInstructions"] for s in starts], [vela.TASK_PROMPT, vela.SYSTEM_PROMPT])
+        self.assertNotIn("First answer", turns[1]["input"][0]["text"])
+        self.assertIn("100 tok (80 in / 20 out)", turns[1]["input"][0]["text"])
+        self.assertTrue(turns[1]["input"][0]["text"].endswith("follow up"))
+        self.assertEqual([s["baseInstructions"] for s in starts], [expected_prompt, expected_prompt])
         self.assertTrue(all("developerInstructions" not in s for s in starts))
         self.assertTrue(all(s["sandbox"] == "danger-full-access" for s in starts))
         self.assertTrue(all(s["approvalPolicy"] == "never" for s in starts))
