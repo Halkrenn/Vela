@@ -2273,8 +2273,8 @@ def _stream_sse_api(
 
     all_chunks: list[str] = []
     agg_tokens: int | None = None
-    agg_in_tokens = 0
-    agg_out_tokens = 0
+    agg_in_tokens: int | None = None
+    agg_out_tokens: int | None = None
     agg_usd: float | None = None
     finish_reason: str | None = None
     saw_reasoning = False
@@ -2298,15 +2298,15 @@ def _stream_sse_api(
         if eff_r_total is None and (r_in is not None or r_out is not None):
             eff_r_total = (r_in or 0) + (r_out or 0)
         if eff_r_total is not None:
-            _emit_event(
-                on_event,
-                {
-                    "type": "usage",
-                    "total_tokens": (agg_tokens or 0) + eff_r_total,
-                    "input_tokens": agg_in_tokens + (r_in or 0),
-                    "output_tokens": agg_out_tokens + (r_out or 0),
-                },
-            )
+            evt_usage: dict[str, Any] = {
+                "type": "usage",
+                "total_tokens": (agg_tokens or 0) + eff_r_total,
+            }
+            if agg_in_tokens is not None or r_in is not None:
+                evt_usage["input_tokens"] = (agg_in_tokens or 0) + (r_in or 0)
+            if agg_out_tokens is not None or r_out is not None:
+                evt_usage["output_tokens"] = (agg_out_tokens or 0) + (r_out or 0)
+            _emit_event(on_event, evt_usage)
 
     def _commit_round_usage(
         r_total: int | None,
@@ -2321,9 +2321,9 @@ def _stream_sse_api(
         if eff_r_total is not None:
             agg_tokens = (agg_tokens or 0) + eff_r_total
         if r_in is not None:
-            agg_in_tokens += r_in
+            agg_in_tokens = (agg_in_tokens or 0) + r_in
         if r_out is not None:
-            agg_out_tokens += r_out
+            agg_out_tokens = (agg_out_tokens or 0) + r_out
         if r_usd is not None:
             agg_usd = (agg_usd or 0.0) + r_usd
 

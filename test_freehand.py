@@ -812,3 +812,71 @@ class FreehandSessionTests(unittest.TestCase):
             self.assertNotIn("sandbox", m_stream.call_args_list[1].kwargs)
             self.assertEqual(sess.cwd, other.resolve())
             self.assertNotIn("read-only", "\n".join(lines).lower())
+
+    def test_missing_usage_metadata_omits_zero_token_meter(self) -> None:
+        events: list[dict] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("OPENROUTER_API_KEY=sk-test\n", encoding="utf-8")
+            sse_no_usage = _FakeSseResponse([
+                'data: {"choices":[{"delta":{"content":"No usage"}}]}\n',
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n',
+                "data: [DONE]\n",
+            ])
+            with mock.patch("providers.urllib.request.urlopen", return_value=sse_no_usage):
+                res = providers._stream_sse_api(
+                    "openrouter",
+                    "test/model",
+                    [{"role": "user", "content": "hi"}],
+                    env_path,
+                    cwd=root,
+                    on_event=events.append,
+                )
+            self.assertIsNone(res["tokens"])
+            self.assertIsNone(res["input_tokens"])
+            self.assertIsNone(res["output_tokens"])
+            self.assertFalse(any(e.get("type") == "usage" for e in events))
+
+            # Also verify total-only usage does not fabricate 0 in / 0 out.
+            total_events: list[dict] = []
+            sse_total_only = _FakeSseResponse([
+                'data: {"choices":[{"delta":{"content":"Total only"}}]}\n',
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":42}}\n',
+                "data: [DONE]\n",
+            ])
+            with mock.patch("providers.urllib.request.urlopen", return_value=sse_total_only):
+                res_total = providers._stream_sse_api(
+                    "openrouter",
+                    "test/model",
+                    [{"role": "user", "content": "hi"}],
+                    env_path,
+                    cwd=root,
+                    on_event=total_events.append,
+                )
+            self.assertEqual(res_total["tokens"], 42)
+            self.assertIsNone(res_total["input_tokens"])
+            self.assertIsNone(res_total["output_tokens"])
+            usage_evt = next(e for e in total_events if e.get("type") == "usage")
+            self.assertNotIn("input_tokens", usage_evt)
+            self.assertNotIn("output_tokens", usage_evt)
+
+            # VelaSession omits token counts for both None and stale (None, 0, 0) payloads.
+            sess, out = self._make_session(root, model="openrouter:demo/model")
+            payloads = [
+                {"reply": "ok1", "tokens": None, "input_tokens": 0, "output_tokens": 0, "elapsed_ms": 200},
+                {"reply": "ok2", "tokens": None, "input_tokens": None, "output_tokens": None, "elapsed_ms": 300},
+                {"reply": "ok3", "tokens": 10, "input_tokens": 7, "output_tokens": 3, "elapsed_ms": 100},
+            ]
+            with mock.patch.object(providers, "stream_model_messages", side_effect=payloads) as m_stream:
+                sess.handle_line("first")
+                sess.handle_line("second")
+                sess.handle_line("third")
+
+            joined = "\n".join(out)
+            self.assertEqual(out[0], "[0.2s]\n")
+            self.assertEqual(out[1], "[0.3s]\n")
+            self.assertNotIn("0 in / 0 out", joined)
+            self.assertNotIn("last=", m_stream.call_args_list[1].kwargs["system_prompt"])
+            self.assertNotIn("last=", m_stream.call_args_list[2].kwargs["system_prompt"])
+            self.assertIn("10 tok (7 in / 3 out)", joined)

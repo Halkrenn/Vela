@@ -619,8 +619,11 @@ class VelaSession(Commands):
             final_in = res.get("input_tokens") if res.get("input_tokens") is not None else turn_in
             final_out = res.get("output_tokens") if res.get("output_tokens") is not None else turn_out
             final_tok = res.get("tokens") if res.get("tokens") is not None else turn_tokens
-            if final_tok is None and (final_in is not None or final_out is not None):
+            if final_tok is None and ((final_in or 0) > 0 or (final_out or 0) > 0):
                 final_tok = int(final_in or 0) + int(final_out or 0)
+            if final_tok is None:
+                final_in = None
+                final_out = None
             if final_tok is not None:
                 self.session_tokens += int(final_tok)
             if res.get("usd") is not None:
