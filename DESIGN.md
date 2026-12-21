@@ -1,16 +1,24 @@
 # Vela design
 
-Vela runs independently of any project. The current working directory belongs to the session. Provider settings belong to the launcher installation or the file selected with --env.
+Vela runs independently of any project. The current working directory belongs to the session; provider settings belong to the launcher installation or the file selected with `--env`.
 
-- vela.py owns the terminal, chat state, model choice, Freehand prompt (`build_freehand_prompt`), runtime meter (`format_runtime_meter`), `transcript.json` lifecycle, and streaming.
-- vela_terminal.py draws the interactive banner, account bar and command menu. Redirected sessions use the plain prompt.
-- vela_commands.py keeps command help and input rules together. Local commands never fall through to the chat stream. `/plan` and `/review` prepend advisory prompt instructions without restricting tools.
-- providers.py handles model discovery, authentication, streaming, the cross-platform `bash` tool loop (`timeout_seconds`), live transcript reload (`load_valid_transcript`), and stripped-down YOLO OAuth wrappers (`danger-full-access` for Codex, `--dangerously-skip-permissions` with the minimal `vela-freehand` agent for Antigravity). The CLI sends a fully qualified model ID so provider selection stays stable.
-- vela.bat is the Windows entry point. It works from another project without changing directories.
-- package_vela.py selects the files for both local installs and the GitHub download. Make changes in the repository, then test a fresh build. Keep settings, saved conversations, runtime transcripts, and provider credentials outside the package.
+- **`vela.py`** owns the session loop, model selection, ~130-word Freehand runtime prompt (`build_freehand_prompt`), per-turn telemetry meter (`format_runtime_meter`), atomic `transcript.json` lifecycle, early-stop/empty-reply warnings, and streaming turn display.
+- **`vela_terminal.py`** draws the full-screen ANSI banner, live quota/balance footer, and `/` command picker; redirected streams automatically fall back to the plain line prompt.
+- **`vela_commands.py`** keeps local command parsing, help search, snapshots, and exports together. Local commands never enter the model stream. `/plan` and `/review` prepend advisory prompt guidance without disabling shell inspection.
+- **`providers.py`** handles credential management, PKCE/CLI OAuth login, model discovery, quota checks, the cross-platform `bash` tool runner (`find_bash_bin`, `_run_bash_tool`, `_kill_process_tree`), the multi-round SSE `bash` tool loop (`_stream_sse_api` up to `MAX_TOOL_ROUNDS = 64`), live transcript validation (`parse_valid_transcript` / `load_valid_transcript`), and stripped-down YOLO OAuth adapters (`CodexAppServerSession` and `_stream_google_oauth`).
+- **`vela.bat`** is the Windows entry point and launches `vela.py` without changing the caller's working directory.
+- **`package_vela.py`** builds a clean release folder containing only runtime files, excluding `.env`, `.vela_state.json`, tests, and `__pycache__`.
 
-Vela follows the Freehand + Pi always-YOLO design: every provider gets direct shell execution in the session workspace with no `/mode`, `--mode`, or `/persist` harness gates. Active sessions lazily write their conversation transcript to `~/.vela-cli/runtime/transcript-<pid>-<id>.json` (never inside the user's project). Models may edit that JSON file to prune or summarize their own context; Vela validates and reloads valid non-empty user/assistant arrays between tool rounds and turns, ignores corrupt edits, syncs on `/undo`, `/trim`, and `/resume`, and deletes the file on `/new` or session close.
+## Freehand + Pi execution model
 
-On turn 2 and later, Vela feeds a compact runtime meter (turn number, context size, last token breakdown, session tokens/cost, and elapsed time) into the model context—appended to `system_prompt` for non-Codex models and prepended to the user input for warm Codex threads so `baseInstructions` stays stable and reuses the thread.
+Every provider runs always-YOLO with no `/mode`, `--mode`, `/persist`, or approval gates:
 
-When a model or folder changes, discard the old chat, delete its runtime transcript, and close the previous Codex session. When history changes, reset the Codex thread so the next prompt uses the edited conversation. Snapshot files contain only the model ID, workspace path and message pairs.
+- **API providers (`openrouter`, `openai_api`, `gemini_api`, `anthropic_api`)** receive only the minimal Freehand prompt and a single `bash(command, timeout_seconds)` schema (`1`–`86400`s). `_run_bash_tool` probes `bash` on Windows (falling back to `powershell.exe -NoProfile -Command` if absent or blocked), caps output at 30,000 characters (head + tail), and terminates the full process tree on timeout or `KeyboardInterrupt`. Gemini `functionCall` echoes preserve raw `part` dictionaries (including `thoughtSignature`).
+- **ChatGPT OAuth (`chatgpt_oauth`)** reuses a warm `codex app-server` thread configured with `baseInstructions` (replacing Codex's default system prompt), `sandbox: "danger-full-access"`, `approvalPolicy: "never"`, and `config: {"mcp_servers": {}}`, declining any unsolicited approval RPCs without prompting.
+- **Google OAuth (`google_oauth`)** atomically writes a static `run_command`-only profile at `~/.gemini/config/agents/vela-freehand.md` (safe across concurrent sessions) and runs `agy --disable-slash-commands --dangerously-skip-permissions --agent vela-freehand --output-format stream-json`, passing dynamic workspace/transcript/meter context in `-p` while draining `stderr` concurrently.
+
+## Editable `transcript.json` and runtime meter
+
+Active turns lazily write `~/.vela-cli/runtime/transcript-<pid>-<id>.json` via temp-file + `os.replace` and delete it on `/new` or `close()`. Between tool rounds and at turn completion, Vela reloads the file if modified and valid (`user`/`assistant` entries with non-UTF-8 or corrupt writes ignored safely), coalesces consecutive same-role messages for strict alternating APIs (Anthropic and Gemini), resets any warm Codex thread when history changes, and permits saving/resuming model-pruned transcripts in `/save` and `/resume`.
+
+From turn 2 onward, `format_runtime_meter` injects turn count, context size, last `(in / out)` token usage, cumulative session tokens/cost, and elapsed time—appended to `system_prompt` for stateless calls and prepended to the latest user turn on warm Codex threads so `baseInstructions` stays stable.
