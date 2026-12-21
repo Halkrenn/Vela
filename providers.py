@@ -324,6 +324,10 @@ def find_agy_bin() -> str | None:
     ])
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def find_bash_bin() -> str | None:
     """Resolve a usable bash binary, probing on Windows to avoid broken sandboxes."""
     candidate = _find_cli_bin("bash", [
@@ -333,7 +337,7 @@ def find_bash_bin() -> str | None:
     ])
     if not candidate:
         return None
-    if os.name == "nt":
+    if _is_windows():
         usable = _bash_probe_cache.get(candidate)
         if usable is None:
             try:
@@ -437,7 +441,7 @@ def _kill_process_tree(proc: Any) -> str:
     """Terminate a subprocess and its descendants, draining stdout without hanging."""
     pid = getattr(proc, "pid", None)
     has_int_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
-    if os.name != "nt":
+    if not _is_windows():
         if has_int_pid:
             try:
                 os.killpg(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
@@ -491,9 +495,10 @@ def _run_bash_tool(
     _emit_event(on_event, {"type": "tool_start", "command": command.strip()})
     timeout = _clamp_bash_timeout(timeout_seconds)
     bash_bin = find_bash_bin()
+    is_win = _is_windows()
     if bash_bin:
         cmd = [bash_bin, "-lc", command]
-    elif os.name == "nt":
+    elif is_win:
         cmd = ["powershell.exe", "-NoProfile", "-Command", command]
     else:
         cmd = ["/bin/sh", "-c", command]
@@ -509,7 +514,7 @@ def _run_bash_tool(
             errors="replace",
             cwd=str(cwd),
             creationflags=NO_WINDOW,
-            start_new_session=(os.name != "nt"),
+            start_new_session=(not is_win),
         )
     except OSError as exc:
         return f"[error launching command: {exc}]\n[exit_code: -1]"

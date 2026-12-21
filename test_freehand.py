@@ -53,7 +53,7 @@ class BashToolExecutionTests(unittest.TestCase):
     def test_run_bash_tool_process_tree_cleanup_on_timeout_and_interrupt(self) -> None:
         # Windows: int pid triggers taskkill /T /F /PID and stdout.close on communicate timeout.
         with tempfile.TemporaryDirectory() as tmp, \
-             mock.patch("providers.os.name", "nt"), \
+             mock.patch("providers._is_windows", return_value=True), \
              mock.patch("providers.find_bash_bin", return_value=None), \
              mock.patch("providers.subprocess.run") as m_run, \
              mock.patch("providers.subprocess.Popen") as m_popen:
@@ -72,7 +72,7 @@ class BashToolExecutionTests(unittest.TestCase):
 
         # POSIX: start_new_session=True and os.killpg on KeyboardInterrupt, then re-raises.
         with tempfile.TemporaryDirectory() as tmp, \
-             mock.patch("providers.os.name", "posix"), \
+             mock.patch("providers._is_windows", return_value=False), \
              mock.patch("providers.find_bash_bin", return_value="/bin/bash"), \
              mock.patch("providers.os.killpg", create=True) as m_killpg, \
              mock.patch("providers.subprocess.Popen") as m_popen:
@@ -101,7 +101,7 @@ class BashToolExecutionTests(unittest.TestCase):
 
     def test_find_bash_bin_probes_windows_candidate_and_caches_failure(self) -> None:
         fake_bash = r"C:\Fake\Git\bin\bash.exe"
-        with mock.patch("providers.os.name", "nt"), \
+        with mock.patch("providers._is_windows", return_value=True), \
              mock.patch("providers._find_cli_bin", return_value=fake_bash), \
              mock.patch("providers._bash_probe_cache", {}), \
              mock.patch("providers.subprocess.run", side_effect=OSError("blocked")) as m_run:
@@ -112,7 +112,7 @@ class BashToolExecutionTests(unittest.TestCase):
     def test_run_bash_tool_falls_back_to_powershell_when_bash_unavailable_on_windows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch("providers.find_bash_bin", return_value=None), \
-             mock.patch("providers.os.name", "nt"), \
+             mock.patch("providers._is_windows", return_value=True), \
              mock.patch("providers.subprocess.Popen") as m_popen:
             proc = m_popen.return_value
             proc.communicate.return_value = ("ok", "")
