@@ -8,6 +8,7 @@ import queue
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -36,6 +37,18 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 BASH_MAX_OUTPUT_CHARS = 30_000
 BASH_TOOL_DESCRIPTION = "Execute a bash command in the workspace directory."
 MAX_TOOL_ROUNDS = 64
+AGY_FREEHAND_AGENT_BODY = (
+    "---\n"
+    "name: vela-freehand\n"
+    "description: Minimal Vela freehand agent with shell execution only.\n"
+    "tools:\n"
+    "  - run_command\n"
+    "---\n"
+    "You are working inside Vela CLI with shell access via `run_command`. "
+    "Follow the session context and instructions provided in the user prompt. "
+    "Be concise, inspect before guessing, verify changes when appropriate, and never "
+    "claim you inspected a file or ran a command unless you did.\n"
+)
 BASH_JSON_SCHEMA = {
     "type": "object",
     "properties": {
@@ -420,6 +433,54 @@ def _clamp_bash_timeout(raw: Any, default: int = 120) -> int:
     return max(1, min(86400, value))
 
 
+def _kill_process_tree(proc: Any) -> str:
+    """Terminate a subprocess and its descendants, draining stdout without hanging."""
+    pid = getattr(proc, "pid", None)
+    has_int_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+    if os.name != "nt":
+        if has_int_pid:
+            try:
+                os.killpg(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        if has_int_pid:
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=5.0,
+                    creationflags=NO_WINDOW,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    stdout = getattr(proc, "stdout", None)
+    try:
+        output, _ = proc.communicate(timeout=5.0)
+        return output or ""
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        if stdout is not None:
+            try:
+                stdout.close()
+            except OSError:
+                pass
+        return ""
+
+
 def _run_bash_tool(
     command: str,
     cwd: Path,
@@ -448,6 +509,7 @@ def _run_bash_tool(
             errors="replace",
             cwd=str(cwd),
             creationflags=NO_WINDOW,
+            start_new_session=(os.name != "nt"),
         )
     except OSError as exc:
         return f"[error launching command: {exc}]\n[exit_code: -1]"
@@ -458,9 +520,11 @@ def _run_bash_tool(
         rc = proc.returncode if isinstance(proc.returncode, int) else 0
     except subprocess.TimeoutExpired:
         timed_out = True
-        proc.kill()
-        output, _ = proc.communicate()
+        output = _kill_process_tree(proc)
         rc = -1
+    except KeyboardInterrupt:
+        _kill_process_tree(proc)
+        raise
 
     text = output or ""
     if len(text) > BASH_MAX_OUTPUT_CHARS:
@@ -1900,25 +1964,48 @@ class CodexAppServerSession:
                     pass
 
 
-def _ensure_agy_freehand_agent(system_prompt: str, agents_dir: Path | None = None) -> str | None:
-    """Write the stripped-down vela-freehand AGY agent profile and return its name."""
+def _atomic_write_text(path: Path, text: str, *, dir_mode: int | None = None) -> None:
+    """Write UTF-8 text atomically via a temp file in the destination directory."""
+    if dir_mode is not None:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=dir_mode)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_name = tf.name
+            tf.write(text)
+            tf.flush()
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _ensure_agy_freehand_agent(agents_dir: Path | None = None) -> str | None:
+    """Write the static stripped-down vela-freehand AGY agent profile and return its name."""
     target_dir = Path(agents_dir) if agents_dir is not None else (Path.home() / ".gemini" / "config" / "agents")
     target_path = target_dir / "vela-freehand.md"
-    body = (
-        "---\n"
-        "name: vela-freehand\n"
-        "description: Minimal Vela freehand agent with shell execution only.\n"
-        "tools:\n"
-        "  - run_command\n"
-        "---\n"
-    )
-    prompt_text = system_prompt.strip()
-    if prompt_text:
-        body += f"{prompt_text}\n"
     try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        if not target_path.exists() or target_path.read_text(encoding="utf-8") != body:
-            target_path.write_text(body, encoding="utf-8")
+        existing: str | None = None
+        if target_path.exists():
+            try:
+                existing = target_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                existing = None
+        if existing != AGY_FREEHAND_AGENT_BODY:
+            _atomic_write_text(target_path, AGY_FREEHAND_AGENT_BODY)
         return "vela-freehand"
     except OSError:
         return None
@@ -1941,12 +2028,12 @@ def _stream_google_oauth(
     if not agy_bin:
         raise RuntimeError("agy CLI not found on PATH for Google OAuth.")
     agent_name = (
-        _ensure_agy_freehand_agent(system_prompt, agents_dir=agents_dir)
+        _ensure_agy_freehand_agent(agents_dir=agents_dir)
         if agents_dir is not None or Path(agy_bin).is_file()
         else None
     )
     effective_prompt = prompt
-    if not agent_name and system_prompt.strip():
+    if system_prompt.strip():
         effective_prompt = f"{system_prompt.strip()}\n\n{prompt}" if prompt.strip() else system_prompt.strip()
     cmd = [agy_bin, "--disable-slash-commands", "--dangerously-skip-permissions"]
     if agent_name:
@@ -2135,15 +2222,13 @@ def _iter_sse_json(
         raise RuntimeError(f"HTTP {exc.code} from {urllib.parse.urlsplit(url).hostname}") from exc
 
 
-def load_valid_transcript(path: Path | None) -> list[dict[str, str]] | None:
-    """Load and validate a non-empty transcript JSON list of user/assistant messages."""
-    if path is None:
+def parse_valid_transcript(raw_text: str | None) -> list[dict[str, str]] | None:
+    """Parse and validate a non-empty transcript JSON list of user/assistant messages."""
+    if not raw_text:
         return None
     try:
-        if not path.exists():
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
         return None
     if not isinstance(data, list) or not data:
         return None
@@ -2156,18 +2241,27 @@ def load_valid_transcript(path: Path | None) -> list[dict[str, str]] | None:
         if not isinstance(role, str) or not isinstance(content, str):
             return None
         role_norm = role.strip().lower()
-        if role_norm not in ("user", "assistant") or not content.strip():
+        if role_norm not in ("user", "assistant"):
+            return None
+        if not content.strip():
+            if role_norm == "assistant":
+                continue
             return None
         out.append({"role": role_norm, "content": content})
     return out or None
+
+
+def load_valid_transcript(path: Path | None) -> list[dict[str, str]] | None:
+    """Load and validate a non-empty transcript JSON list of user/assistant messages."""
+    return parse_valid_transcript(_read_raw_transcript(path))
 
 
 def _read_raw_transcript(path: Path | None) -> str | None:
     if path is None:
         return None
     try:
-        return path.read_text(encoding="utf-8") if path.exists() else None
-    except OSError:
+        return path.read_text(encoding="utf-8-sig") if path.exists() else None
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -2227,7 +2321,13 @@ def _build_anthropic_messages(
             if not system_prompt.strip():
                 sys_parts.append(content)
             continue
-        api_msgs.append({"role": "assistant" if role == "assistant" else "user", "content": content})
+        mapped_role = "assistant" if role == "assistant" else "user"
+        if api_msgs and api_msgs[-1]["role"] == mapped_role:
+            api_msgs[-1]["content"] += "\n\n" + content
+        else:
+            api_msgs.append({"role": mapped_role, "content": content})
+    if api_msgs and api_msgs[0]["role"] == "assistant":
+        api_msgs.insert(0, {"role": "user", "content": "[conversation summary]"})
     return sys_parts, api_msgs
 
 
@@ -2246,7 +2346,13 @@ def _build_gemini_contents(
             if not system_prompt.strip():
                 sys_parts.append(content)
             continue
-        contents.append({"role": "model" if role == "assistant" else "user", "parts": [{"text": content}]})
+        mapped_role = "model" if role == "assistant" else "user"
+        if contents and contents[-1]["role"] == mapped_role:
+            contents[-1]["parts"][0]["text"] += "\n\n" + content
+        else:
+            contents.append({"role": mapped_role, "parts": [{"text": content}]})
+    if contents and contents[0]["role"] == "model":
+        contents.insert(0, {"role": "user", "parts": [{"text": "[conversation summary]"}]})
     return sys_parts, contents
 
 
@@ -2288,7 +2394,7 @@ def _stream_sse_api(
         if raw_now is None or raw_now == last_raw_transcript:
             return
         last_raw_transcript = raw_now
-        parsed = load_valid_transcript(transcript_path)
+        parsed = parse_valid_transcript(raw_now)
         if parsed is not None:
             base_messages = parsed
             reloaded_transcript = parsed
@@ -2470,7 +2576,12 @@ def _stream_sse_api(
             function_calls: list[dict[str, Any]] = []
 
             sys_parts, contents = _build_gemini_contents(base_messages, system_prompt)
-            payload = {"contents": contents + active_suffix, "tools": tools_payload}
+            if contents and active_suffix and contents[-1]["role"] == active_suffix[0]["role"]:
+                merged_first = {**active_suffix[0], "parts": contents[-1]["parts"] + active_suffix[0]["parts"]}
+                full_contents = contents[:-1] + [merged_first] + active_suffix[1:]
+            else:
+                full_contents = contents + active_suffix
+            payload = {"contents": full_contents, "tools": tools_payload}
             if sys_parts:
                 payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
             for obj in _iter_sse_json(url, headers={}, payload=payload, timeout_s=timeout_s):
@@ -2552,10 +2663,19 @@ def _stream_sse_api(
             last_tool_idx: int | None = None
 
             sys_parts, api_msgs = _build_anthropic_messages(base_messages, system_prompt)
+            if api_msgs and active_suffix and api_msgs[-1]["role"] == active_suffix[0]["role"]:
+                prev_content = api_msgs[-1]["content"]
+                next_content = active_suffix[0]["content"]
+                prev_blocks = [{"type": "text", "text": prev_content}] if isinstance(prev_content, str) else list(prev_content)
+                next_blocks = [{"type": "text", "text": next_content}] if isinstance(next_content, str) else list(next_content)
+                merged_first = {**active_suffix[0], "content": prev_blocks + next_blocks}
+                full_msgs = api_msgs[:-1] + [merged_first] + active_suffix[1:]
+            else:
+                full_msgs = api_msgs + active_suffix
             payload = {
                 "model": slug,
                 "max_tokens": 4096,
-                "messages": api_msgs + active_suffix,
+                "messages": full_msgs,
                 "tools": tools_payload,
                 "stream": True,
             }

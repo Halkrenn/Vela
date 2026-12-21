@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -9,10 +10,15 @@ from test_providers import _FakePipePopen
 
 class PermissionTests(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tmp_path = Path(tmp.name)
         with patch.object(providers, "get_all_provider_statuses", return_value=[]):
             self.s = vela.VelaSession(
                 initial_model="chatgpt_oauth:gpt-6.3-astra",
                 cwd=vela.CLI_DIR,
+                state_path=tmp_path / "state.json",
+                data_dir=tmp_path / "data",
                 input_fn=Mock(side_effect=["yes", "", "no", "yes"]),
                 out_fn=Mock(),
                 delta_fn=Mock(),

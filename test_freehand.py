@@ -50,6 +50,42 @@ class BashToolExecutionTests(unittest.TestCase):
             proc.kill.assert_called_once()
         self.assertIn("[timed out after 2s]", out)
 
+    def test_run_bash_tool_process_tree_cleanup_on_timeout_and_interrupt(self) -> None:
+        # Windows: int pid triggers taskkill /T /F /PID and stdout.close on communicate timeout.
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch("providers.os.name", "nt"), \
+             mock.patch("providers.find_bash_bin", return_value=None), \
+             mock.patch("providers.subprocess.run") as m_run, \
+             mock.patch("providers.subprocess.Popen") as m_popen:
+            proc = m_popen.return_value
+            proc.pid = 4242
+            proc.stdout = mock.Mock()
+            proc.communicate.side_effect = [
+                subprocess.TimeoutExpired(cmd="hang", timeout=2),
+                subprocess.TimeoutExpired(cmd="hang", timeout=5),
+            ]
+            out = providers._run_bash_tool("hang", Path(tmp), timeout_seconds=2)
+            m_run.assert_called_once()
+            self.assertEqual(m_run.call_args.args[0], ["taskkill", "/T", "/F", "/PID", "4242"])
+            proc.stdout.close.assert_called_once()
+            self.assertIn("[timed out after 2s]", out)
+
+        # POSIX: start_new_session=True and os.killpg on KeyboardInterrupt, then re-raises.
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch("providers.os.name", "posix"), \
+             mock.patch("providers.find_bash_bin", return_value="/bin/bash"), \
+             mock.patch("providers.os.killpg", create=True) as m_killpg, \
+             mock.patch("providers.subprocess.Popen") as m_popen:
+            proc = m_popen.return_value
+            proc.pid = 5151
+            proc.stdout = mock.Mock()
+            proc.communicate.side_effect = [KeyboardInterrupt(), ("", "")]
+            with self.assertRaises(KeyboardInterrupt):
+                providers._run_bash_tool("sleep 99", Path(tmp), timeout_seconds=10)
+            self.assertTrue(m_popen.call_args.kwargs.get("start_new_session"))
+            m_killpg.assert_called_once()
+            self.assertEqual(m_killpg.call_args.args[0], 5151)
+
     def test_run_bash_tool_truncates_large_output_preserving_head_and_tail(self) -> None:
         big = "HEAD_MARKER_" + ("x" * 40_000) + "_TAIL_MARKER"
         with tempfile.TemporaryDirectory() as tmp, \
@@ -123,6 +159,166 @@ class TranscriptReloadTests(unittest.TestCase):
                     {"role": "assistant", "content": "yo"},
                 ],
             )
+
+            # UTF-16LE bytes must return None without raising UnicodeDecodeError.
+            utf16 = root / "utf16.json"
+            utf16.write_bytes(b"\xff\xfe" + json.dumps([{"role": "user", "content": "hi"}]).encode("utf-16-le"))
+            self.assertIsNone(providers.load_valid_transcript(utf16))
+            self.assertIsNone(providers._read_raw_transcript(utf16))
+
+            # UTF-8 with BOM (e.g. PowerShell Set-Content -Encoding UTF8) loads cleanly.
+            bom = root / "bom.json"
+            bom.write_text(json.dumps([{"role": "user", "content": "bom-ok"}]), encoding="utf-8-sig")
+            self.assertEqual(providers.load_valid_transcript(bom), [{"role": "user", "content": "bom-ok"}])
+
+            # Blank assistant entries are skipped cleanly; blank user entries still fail.
+            with_empty_assistant = root / "empty_assistant.json"
+            with_empty_assistant.write_text(
+                json.dumps([
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": ""},
+                    {"role": "user", "content": "next"},
+                ]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                providers.load_valid_transcript(with_empty_assistant),
+                [
+                    {"role": "user", "content": "hi"},
+                    {"role": "user", "content": "next"},
+                ],
+            )
+            only_empty_assistant = root / "only_empty_assistant.json"
+            only_empty_assistant.write_text(
+                json.dumps([{"role": "assistant", "content": "   "}]),
+                encoding="utf-8",
+            )
+            self.assertIsNone(providers.load_valid_transcript(only_empty_assistant))
+
+    def test_sse_reload_reads_once_and_ignores_utf16le_rewrite(self) -> None:
+        initial = [{"role": "user", "content": "start"}]
+        pruned = [{"role": "user", "content": "pruned"}]
+
+        def _make_urlopen():
+            rounds = [
+                _FakeSseResponse([
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\\"command\\":\\"edit\\"}"}}]}}]}\n',
+                    'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n',
+                    "data: [DONE]\n",
+                ]),
+                _FakeSseResponse([
+                    'data: {"choices":[{"delta":{"content":"ok"}}]}\n',
+                    'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n',
+                    "data: [DONE]\n",
+                ]),
+            ]
+            return lambda _req, timeout=None: rounds.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("OPENROUTER_API_KEY=sk-test\n", encoding="utf-8")
+            tpath = root / "transcript.json"
+            tpath.write_text(json.dumps(initial), encoding="utf-8")
+
+            def _rewrite_valid(cmd, cwd, timeout_seconds=120, on_event=None):
+                tpath.write_text(json.dumps(pruned), encoding="utf-8")
+                return "ok\n[exit_code: 0]"
+
+            with mock.patch("providers.urllib.request.urlopen", side_effect=_make_urlopen()), \
+                 mock.patch("providers._run_bash_tool", side_effect=_rewrite_valid), \
+                 mock.patch.object(providers, "load_valid_transcript", side_effect=AssertionError("should not re-read")):
+                res = providers._stream_sse_api("openrouter", "test/model", initial, env_path, cwd=root, transcript_path=tpath)
+            self.assertEqual(res["transcript_messages"], pruned)
+
+            tpath.write_text(json.dumps(initial), encoding="utf-8")
+
+            def _rewrite_utf16(cmd, cwd, timeout_seconds=120, on_event=None):
+                tpath.write_bytes(b"\xff\xfe" + json.dumps(pruned).encode("utf-16-le"))
+                return "ok\n[exit_code: 0]"
+
+            with mock.patch("providers.urllib.request.urlopen", side_effect=_make_urlopen()), \
+                 mock.patch("providers._run_bash_tool", side_effect=_rewrite_utf16):
+                res_bad = providers._stream_sse_api("openrouter", "test/model", initial, env_path, cwd=root, transcript_path=tpath)
+            self.assertIsNone(res_bad["transcript_messages"])
+
+    def test_anthropic_and_gemini_coalesce_and_prepend_non_alternating_history(self) -> None:
+        edited = [
+            {"role": "assistant", "content": "summary 1"},
+            {"role": "assistant", "content": "summary 2"},
+            {"role": "user", "content": "q1"},
+            {"role": "user", "content": "q2"},
+            {"role": "assistant", "content": "a1"},
+        ]
+        _, ant_msgs = providers._build_anthropic_messages(edited, "sys")
+        self.assertEqual(
+            ant_msgs,
+            [
+                {"role": "user", "content": "[conversation summary]"},
+                {"role": "assistant", "content": "summary 1\n\nsummary 2"},
+                {"role": "user", "content": "q1\n\nq2"},
+                {"role": "assistant", "content": "a1"},
+            ],
+        )
+        _, gem_contents = providers._build_gemini_contents(edited, "sys")
+        self.assertEqual(
+            gem_contents,
+            [
+                {"role": "user", "parts": [{"text": "[conversation summary]"}]},
+                {"role": "model", "parts": [{"text": "summary 1\n\nsummary 2"}]},
+                {"role": "user", "parts": [{"text": "q1\n\nq2"}]},
+                {"role": "model", "parts": [{"text": "a1"}]},
+            ],
+        )
+        self.assertEqual(providers._build_anthropic_messages([], "sys")[1], [])
+        self.assertEqual(providers._build_gemini_contents([], "sys")[1], [])
+
+        # Trailing assistant/model in edited transcript merges cleanly with active_suffix tool round.
+        ant_captured: list[dict] = []
+        ant_rounds = [
+            _FakeSseResponse([
+                'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"bash","input":{}}}\n',
+                'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"command\\":\\"edit\\"}"}}\n',
+                'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}\n',
+            ]),
+            _FakeSseResponse([
+                'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"done"}}\n',
+                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n',
+            ]),
+        ]
+        gem_captured: list[dict] = []
+        gem_rounds = [
+            _FakeSseResponse([
+                'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"bash","args":{"command":"edit"}}}]}}]}\n',
+            ]),
+            _FakeSseResponse([
+                'data: {"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}]}\n',
+            ]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("ANTHROPIC_API_KEY=a\nGEMINI_API_KEY=g\n", encoding="utf-8")
+            tpath = root / "transcript.json"
+            trailing_asst = [{"role": "assistant", "content": "condensed"}]
+
+            def _write_trailing_asst(cmd, cwd, timeout_seconds=120, on_event=None):
+                tpath.write_text(json.dumps(trailing_asst), encoding="utf-8")
+                return "ok\n[exit_code: 0]"
+
+            tpath.write_text(json.dumps([{"role": "user", "content": "go"}]), encoding="utf-8")
+            with mock.patch("providers.urllib.request.urlopen", side_effect=lambda req, timeout=None: (ant_captured.append(json.loads(req.data.decode("utf-8"))), ant_rounds.pop(0))[1]), \
+                 mock.patch("providers._run_bash_tool", side_effect=_write_trailing_asst):
+                providers._stream_sse_api("anthropic_api", "claude-test", [{"role": "user", "content": "go"}], env_path, cwd=root, transcript_path=tpath)
+            ant_r2_roles = [m["role"] for m in ant_captured[1]["messages"]]
+            self.assertEqual(ant_r2_roles, ["user", "assistant", "user"])
+
+            tpath.write_text(json.dumps([{"role": "user", "content": "go"}]), encoding="utf-8")
+            with mock.patch("providers.urllib.request.urlopen", side_effect=lambda req, timeout=None: (gem_captured.append(json.loads(req.data.decode("utf-8"))), gem_rounds.pop(0))[1]), \
+                 mock.patch("providers._run_bash_tool", side_effect=_write_trailing_asst):
+                providers._stream_sse_api("gemini_api", "gemini-test", [{"role": "user", "content": "go"}], env_path, cwd=root, transcript_path=tpath)
+            gem_r2_roles = [c["role"] for c in gem_captured[1]["contents"]]
+            self.assertEqual(gem_r2_roles, ["user", "model", "user"])
 
     def test_sse_loop_reloads_edited_transcript_mid_turn(self) -> None:
         initial = [
@@ -386,18 +582,27 @@ class OAuthYoloTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             agents_dir = root / "agents"
-            name = providers._ensure_agy_freehand_agent("Custom system prompt", agents_dir=agents_dir)
+            name = providers._ensure_agy_freehand_agent(agents_dir=agents_dir)
             self.assertEqual(name, "vela-freehand")
             agent_file = agents_dir / "vela-freehand.md"
             self.assertTrue(agent_file.is_file())
             content = agent_file.read_text(encoding="utf-8")
             self.assertIn("name: vela-freehand", content)
             self.assertIn("tools:\n  - run_command", content)
-            self.assertIn("Custom system prompt", content)
+            self.assertNotIn("transcript-", content)
 
-            # Re-running with identical prompt keeps working cleanly.
+            # Re-running keeps static profile unchanged and writes atomically (no leftover .tmp files).
             self.assertEqual(
-                providers._ensure_agy_freehand_agent("Custom system prompt", agents_dir=agents_dir),
+                providers._ensure_agy_freehand_agent(agents_dir=agents_dir),
+                "vela-freehand",
+            )
+            self.assertEqual(agent_file.read_text(encoding="utf-8"), content)
+            self.assertEqual(list(agents_dir.glob("*.tmp")), [])
+
+            # Corrupt UTF-16LE existing profile is overwritten cleanly without raising.
+            agent_file.write_bytes(b"\xff\xfe" + "broken".encode("utf-16-le"))
+            self.assertEqual(
+                providers._ensure_agy_freehand_agent(agents_dir=agents_dir),
                 "vela-freehand",
             )
             self.assertEqual(agent_file.read_text(encoding="utf-8"), content)
@@ -405,7 +610,7 @@ class OAuthYoloTests(unittest.TestCase):
             # Passing a regular file path triggers OSError on mkdir and returns None.
             blocker = root / "not-a-dir"
             blocker.write_text("x", encoding="utf-8")
-            self.assertIsNone(providers._ensure_agy_freehand_agent("Custom", agents_dir=blocker))
+            self.assertIsNone(providers._ensure_agy_freehand_agent(agents_dir=blocker))
 
     def test_stream_google_oauth_uses_yolo_agent_and_extracts_usage_and_stderr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -426,7 +631,7 @@ class OAuthYoloTests(unittest.TestCase):
                     "gemini-test",
                     "user msg",
                     root,
-                    system_prompt="SYS_ONLY_IN_AGENT",
+                    system_prompt="DYNAMIC_SESSION_PROMPT",
                     agents_dir=agents_dir,
                     on_event=events.append,
                 )
@@ -440,8 +645,10 @@ class OAuthYoloTests(unittest.TestCase):
             self.assertNotIn("--mode", cmd)
             self.assertNotIn("plan", cmd)
             prompt_arg = cmd[cmd.index("-p") + 1]
-            self.assertEqual(prompt_arg, "user msg")
-            self.assertNotIn("SYS_ONLY_IN_AGENT", prompt_arg)
+            self.assertIn("DYNAMIC_SESSION_PROMPT", prompt_arg)
+            self.assertIn("user msg", prompt_arg)
+            agent_body = (agents_dir / "vela-freehand.md").read_text(encoding="utf-8")
+            self.assertNotIn("DYNAMIC_SESSION_PROMPT", agent_body)
             self.assertEqual(res["reply"], "Hello")
             self.assertEqual(res["input_tokens"], 120)
             self.assertEqual(res["output_tokens"], 45)
@@ -456,7 +663,7 @@ class OAuthYoloTests(unittest.TestCase):
                         "gemini-test",
                         "user msg",
                         root,
-                        system_prompt="SYS_ONLY_IN_AGENT",
+                        system_prompt="DYNAMIC_SESSION_PROMPT",
                         agents_dir=agents_dir,
                     )
             self.assertIn(long_err, str(ctx.exception))
@@ -511,10 +718,10 @@ class OAuthYoloTests(unittest.TestCase):
                  mock.patch.object(providers, "_ensure_agy_freehand_agent", return_value="vela-freehand") as m_agent, \
                  mock.patch.object(providers.subprocess, "Popen", return_value=proc2) as m_popen:
                 providers._stream_google_oauth("gemini-test", "user msg", root, system_prompt="SYS")
-            m_agent.assert_called_once_with("SYS", agents_dir=None)
+            m_agent.assert_called_once_with(agents_dir=None)
             cmd2 = m_popen.call_args.args[0]
             self.assertIn("--agent", cmd2)
-            self.assertNotIn("SYS", cmd2[cmd2.index("-p") + 1])
+            self.assertIn("SYS", cmd2[cmd2.index("-p") + 1])
 
     def test_stream_model_messages_google_oauth_avoids_duplicating_system_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -622,6 +829,8 @@ class FreehandSessionTests(unittest.TestCase):
         return sess, lines
 
     def test_build_freehand_prompt_content_and_length(self) -> None:
+        import platform
+        import sys
         import vela
 
         cwd = Path("/tmp/demo-workspace")
@@ -629,14 +838,40 @@ class FreehandSessionTests(unittest.TestCase):
         prompt = vela.build_freehand_prompt(cwd, tpath)
         words = prompt.split()
         self.assertGreaterEqual(len(words), 80)
-        self.assertLessEqual(len(words), 230)
+        self.assertLessEqual(len(words), 220)
         self.assertIn(str(cwd), prompt)
         self.assertIn(str(tpath), prompt)
+        self.assertIn(f"OS: {platform.system()} ({sys.platform})", prompt)
         self.assertIn("bash", prompt)
         self.assertIn("timeout_seconds", prompt)
         self.assertIn("Nothing else is decided for you", prompt)
         for marker in ("VELA_DONE", "VELA_CONTINUE", "VELA_BLOCKED"):
             self.assertNotIn(marker, prompt)
+
+    def test_session_transcript_utf16le_and_atomic_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sess, _ = self._make_session(root)
+
+            def _write_utf16(model, msgs, env_p, **kwargs):
+                sess.transcript_path.write_bytes(b"\xff\xfe" + json.dumps([{"role": "user", "content": "x"}]).encode("utf-16-le"))
+                return {"reply": "ok"}
+
+            with mock.patch.object(providers, "stream_model_messages", side_effect=_write_utf16):
+                sess.handle_line("hello")
+            self.assertEqual(
+                sess.messages,
+                [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "ok"}],
+            )
+            self.assertEqual(json.loads(sess.transcript_path.read_text(encoding="utf-8")), sess.messages)
+            self.assertEqual(list(sess.transcript_path.parent.glob("*.tmp")), [])
+
+            sess.transcript_path.write_bytes(b"\xff\xfe" + "bad".encode("utf-16-le"))
+            self.assertIsNone(sess._read_transcript_text())
+
+            with mock.patch("os.replace", wraps=providers.os.replace) as m_replace:
+                sess._sync_transcript()
+            m_replace.assert_called_once()
 
     def test_transcript_lifecycle_sync_reload_undo_trim_new_close(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

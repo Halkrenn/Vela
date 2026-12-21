@@ -125,3 +125,71 @@ class CommandTests(unittest.TestCase):
         path.write_text(path.read_text().replace('"user"', '"system"'))
         self.send("/resume snapshot")
         self.assertEqual(len(self.s.messages),4)
+
+    def test_resume_odd_and_non_alternating_snapshot_and_empty_guard(self):
+        import json
+
+        sessions_dir = self.s.data_dir / "sessions"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        odd_msgs = [
+            {"role": "assistant", "content": "summary"},
+            {"role": "user", "content": "q1"},
+            {"role": "user", "content": "q2"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "q3"},
+        ]
+        (sessions_dir / "odd.json").write_text(
+            json.dumps({"model": self.s.model, "cwd": str(self.root), "messages": odd_msgs}),
+            encoding="utf-8",
+        )
+        self.send("/resume odd")
+        self.assertEqual(self.s.messages, odd_msgs)
+        self.assertTrue(self.s.transcript_path.exists())
+
+        (sessions_dir / "empty.json").write_text(
+            json.dumps({"model": self.s.model, "cwd": str(self.root), "messages": []}),
+            encoding="utf-8",
+        )
+        self.send("/resume empty")
+        self.assertEqual(self.s.messages, [])
+        self.assertFalse(self.s.transcript_path.exists())
+
+    def test_undo_and_retry_handle_non_pair_lengths(self):
+        self.s.messages = [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "assistant", "content": "a2"},
+        ]
+        self.send("/undo")
+        self.assertEqual(self.s.messages, [])
+
+        self.s.messages = [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+        ]
+        self.send("/undo")
+        self.assertEqual(self.s.messages, [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}])
+
+        self.s.messages = [
+            {"role": "assistant", "content": "a0"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "assistant", "content": "a2"},
+        ]
+        self.send("/retry")
+        self.assertEqual(self.ask.call_args.args[1][-1]["content"], "u1")
+        self.assertEqual(
+            self.s.messages,
+            [
+                {"role": "assistant", "content": "a0"},
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "ok"},
+            ],
+        )
+
+        self.ask.reset_mock()
+        self.s.messages = [{"role": "assistant", "content": "only-asst"}]
+        self.send("/retry")
+        self.ask.assert_not_called()
+        self.assertEqual(self.s.messages, [{"role": "assistant", "content": "only-asst"}])

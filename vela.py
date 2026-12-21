@@ -3,6 +3,7 @@ import argparse
 import getpass
 import json
 import os
+import platform
 import sys
 import threading
 import time
@@ -29,8 +30,8 @@ PRIMARY_PROVIDER_LABELS = {
 def build_freehand_prompt(cwd: Path, transcript_path: Path) -> str:
     """Build the minimal Freehand + Pi system prompt with workspace and transcript context."""
     return (
-        f"You are working inside Vela CLI with full shell access in `{cwd}` via `bash` "
-        "(or your provider's native shell tool).\n"
+        f"You are working inside Vela CLI with full shell access in `{cwd}` on "
+        f"OS: {platform.system()} ({sys.platform}) via `bash` (or your provider's native shell tool).\n"
         f"Your live conversation transcript is stored at `{transcript_path}` as a JSON list of "
         '{"role": "user"|"assistant", "content": "..."} objects. You may read, rewrite, trim, '
         "or summarize it at any time to manage your context window; Vela validates and reloads "
@@ -206,16 +207,16 @@ class VelaSession(Commands):
 
     def _read_transcript_text(self) -> str | None:
         try:
-            return self.transcript_path.read_text(encoding="utf-8") if self.transcript_path.exists() else None
-        except OSError:
+            return self.transcript_path.read_text(encoding="utf-8-sig") if self.transcript_path.exists() else None
+        except (OSError, UnicodeDecodeError):
             return None
 
     def _sync_transcript(self) -> None:
         try:
-            self.transcript_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            self.transcript_path.write_text(
+            providers._atomic_write_text(
+                self.transcript_path,
                 json.dumps(self.messages, ensure_ascii=False, indent=2),
-                encoding="utf-8",
+                dir_mode=0o700,
             )
         except OSError:
             pass
@@ -607,7 +608,7 @@ class VelaSession(Commands):
             if edited is None:
                 raw_after = self._read_transcript_text()
                 if raw_after is not None and raw_after != raw_before:
-                    edited = providers.load_valid_transcript(self.transcript_path)
+                    edited = providers.parse_valid_transcript(raw_after)
             if isinstance(edited, list) and edited:
                 self.messages = [dict(m) for m in edited]
                 if self.codex_session:

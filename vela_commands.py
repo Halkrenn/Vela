@@ -145,15 +145,17 @@ class Commands:
                 if data.get("model") != self.model or data.get("cwd") != str(self.cwd):
                     raise ValueError("Choose the original model and folder first. See /sessions.")
                 messages = data.get("messages")
-                if (not isinstance(messages, list) or len(messages) % 2 or
+                if (not isinstance(messages, list) or
                         any(not isinstance(m, dict) or set(m) != {"role", "content"} or
-                            m["role"] != ("assistant" if j % 2 else "user") or
-                            not isinstance(m["content"], str) for j, m in enumerate(messages))):
+                            m["role"] not in ("user", "assistant") or
+                            not isinstance(m["content"], str) for m in messages)):
                     raise ValueError("Invalid conversation.")
                 self._reset_chat()
                 self.messages = messages
-                self._sync_transcript()
-                self.out_fn(f"Restored {len(messages)//2} turns.")
+                if self.messages:
+                    self._sync_transcript()
+                count_label = f"{len(messages)//2} turns" if len(messages) % 2 == 0 else f"{len(messages)} messages"
+                self.out_fn(f"Restored {count_label}.")
                 return
             write_new(path, json.dumps(dict(model=self.model, cwd=str(self.cwd), messages=self.messages)))
         self.out_fn(f"Saved locally: {path}")
@@ -276,8 +278,15 @@ class Commands:
             if self.codex_session:
                 self.codex_session.reset_thread()
             if cmd == "retry":
-                previous = self.messages[-2:]
-                del self.messages[-2:]
+                last_user = next(
+                    (i for i in range(len(self.messages) - 1, -1, -1) if self.messages[i]["role"] == "user"),
+                    None,
+                )
+                if last_user is None:
+                    self.out_fn("No user prompt to retry.")
+                    return
+                previous = self.messages[last_user:]
+                del self.messages[last_user:]
                 length = len(self.messages)
                 try:
                     self._chat(previous[0]["content"])
@@ -288,7 +297,10 @@ class Commands:
                             self._sync_transcript()
                 return
             if cmd == "undo":
-                del self.messages[-2:]
+                while self.messages and self.messages[-1]["role"] == "assistant":
+                    self.messages.pop()
+                if self.messages and self.messages[-1]["role"] == "user":
+                    self.messages.pop()
             else:
                 self.messages = self.messages[-2*count:]
             if self.messages:
