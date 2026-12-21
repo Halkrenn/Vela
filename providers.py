@@ -33,6 +33,9 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 URL_RE = re.compile(r"https://[^\s\"'<>]+")
 GLOG_RE = re.compile(r"^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+BASH_MAX_OUTPUT_CHARS = 30_000
+BASH_TOOL_DESCRIPTION = "Execute a bash command in the workspace directory."
+_bash_probe_cache: dict[str, bool] = {}
 LEGACY_GOOGLE_OAUTH_SLUGS = {
     "gemini-4-neon": "gemini-4-neon-medium",
     "gemini-4-hydrogen": "gemini-4-hydrogen-medium",
@@ -299,6 +302,35 @@ def find_agy_bin() -> str | None:
     ])
 
 
+def find_bash_bin() -> str | None:
+    """Resolve a usable bash binary, probing on Windows to avoid broken sandboxes."""
+    candidate = _find_cli_bin("bash", [
+        Path("C:/Program Files/Git/bin/bash.exe"),
+        Path("C:/Program Files (x86)/Git/bin/bash.exe"),
+        Path.home() / "AppData/Local/Programs/Git/bin/bash.exe",
+    ])
+    if not candidate:
+        return None
+    if os.name == "nt":
+        usable = _bash_probe_cache.get(candidate)
+        if usable is None:
+            try:
+                res = subprocess.run(
+                    [candidate, "-c", "exit 0"],
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=5.0,
+                    creationflags=NO_WINDOW,
+                )
+                usable = res.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                usable = False
+            _bash_probe_cache[candidate] = usable
+        if not usable:
+            return None
+    return candidate
+
+
 def read_env_dict(env_path: Path) -> dict[str, str]:
     """Read KEY=VALUE pairs from a .env file, falling back to process env if absent."""
     env: dict[str, str] = {}
@@ -366,6 +398,74 @@ def _run_cli(cmd: list[str], timeout_s: float = 15.0) -> subprocess.CompletedPro
         timeout=timeout_s,
         creationflags=NO_WINDOW,
     )
+
+
+def _clamp_bash_timeout(raw: Any, default: int = 120) -> int:
+    """Clamp a tool timeout in seconds into [1, 86400], falling back to default."""
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(86400, value))
+
+
+def _run_bash_tool(
+    command: str,
+    cwd: Path,
+    timeout_seconds: Any = 120,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> str:
+    """Run a shell command in cwd with timeout, event emission, and output truncation."""
+    _emit_event(on_event, {"type": "tool_start", "command": command.strip()})
+    timeout = _clamp_bash_timeout(timeout_seconds)
+    bash_bin = find_bash_bin()
+    if bash_bin:
+        cmd = [bash_bin, "-lc", command]
+    elif os.name == "nt":
+        cmd = ["powershell.exe", "-NoProfile", "-Command", command]
+    else:
+        cmd = ["/bin/sh", "-c", command]
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(cwd),
+            creationflags=NO_WINDOW,
+        )
+    except OSError as exc:
+        return f"[error launching command: {exc}]\n[exit_code: -1]"
+
+    timed_out = False
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+        rc = proc.returncode if isinstance(proc.returncode, int) else 0
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        output, _ = proc.communicate()
+        rc = -1
+
+    text = output or ""
+    if len(text) > BASH_MAX_OUTPUT_CHARS:
+        half = BASH_MAX_OUTPUT_CHARS // 2
+        omitted = len(text) - BASH_MAX_OUTPUT_CHARS
+        text = f"{text[:half]}\n... [truncated {omitted} chars] ...\n{text[-half:]}"
+
+    parts: list[str] = []
+    if text:
+        parts.append(text.rstrip("\n"))
+    if timed_out:
+        parts.append(f"[timed out after {timeout}s]")
+    parts.append(f"[exit_code: {rc}]")
+    return "\n".join(parts)
 
 
 def _http_json(
