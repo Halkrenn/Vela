@@ -251,6 +251,8 @@ class Commands:
             self._print_status()
         elif cmd == "doctor":
             self.out_fn(f"Python {sys.version.split()[0]} | Local data: {self.data_dir}")
+            fallback = "powershell.exe" if providers._is_windows() else "/bin/sh"
+            self.out_fn(f"bash: {providers.find_bash_bin() or f'not found (fallback: {fallback})'}")
             for key, finder in (("codex", providers.find_codex_bin), ("agy", providers.find_agy_bin)):
                 self.out_fn(f"{key}: {finder() or 'not found'}")
         elif cmd == "context":

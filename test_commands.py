@@ -28,8 +28,16 @@ class CommandTests(unittest.TestCase):
     def test_local_commands(self):
         self.send("/", "/hlep", "/help resume", "/clear oops", "/mode nope", "/persist status", "/permissions", "/doctor")
         self.ask.assert_not_called()
-        self.assertIn("/resume", "\n".join(self.log))
-        self.assertIn("Unknown", "\n".join(self.log))
+        joined = "\n".join(self.log)
+        self.assertIn("/resume", joined)
+        self.assertIn("Unknown", joined)
+        self.assertIn("bash:", joined)
+
+    def test_doctor_reports_bash_fallback_when_absent(self):
+        with patch("providers.find_bash_bin", return_value=None), \
+             patch("providers._is_windows", return_value=True):
+            self.send("/doctor")
+        self.assertIn("bash: not found (fallback: powershell.exe)", "\n".join(self.log))
 
     def test_plan_and_review_keep_prefixes_without_sandbox_modes(self):
         from vela_commands import PREFIXES

@@ -20,7 +20,7 @@ cd Vela
 python vela.py
 ~~~
 
-Or download the latest **Vela-v0.2.0.zip** from [Releases](https://github.com/Halkrenn/Vela/releases) and extract it. On Windows, double-click `vela.bat` or run `python vela.py` (`--cwd <folder>`, `--model <provider:slug>`, `--env <path>`, `--commands`).
+Or download the latest release zip from [Releases](https://github.com/Halkrenn/Vela/releases) and extract it. On Windows, double-click `vela.bat` or run `python vela.py` (`--cwd <folder>`, `--model <provider:slug>`, `--env <path>`, `--commands`).
 
 1. Run `/login` to connect OpenRouter, ChatGPT, or Google Gemini—or [set an API key](#providers).
 2. Run `/models` and pick a model by number.
