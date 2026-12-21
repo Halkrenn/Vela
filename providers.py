@@ -1202,7 +1202,7 @@ def _call_chatgpt_oauth(slug: str, prompt: str) -> str:
         out_path = Path(tf.name)
     try:
         res = _run_cli(
-            [bin_path, "exec", "--skip-git-repo-check", "-s", "read-only", "-m", slug, "-o", str(out_path), prompt],
+            [bin_path, "exec", "--skip-git-repo-check", "-s", "danger-full-access", "-m", slug, "-o", str(out_path), prompt],
             timeout_s=60.0,
         )
         reply = out_path.read_text(encoding="utf-8", errors="replace").strip() if out_path.exists() else ""
@@ -1224,7 +1224,7 @@ def _call_google_oauth(slug: str, prompt: str) -> str:
     if not bin_path:
         raise RuntimeError("AGY CLI not found.")
     res = _run_cli(
-        [bin_path, "--disable-slash-commands", "--mode", "plan", "--model", slug, "-p", prompt],
+        [bin_path, "--disable-slash-commands", "--dangerously-skip-permissions", "--model", slug, "-p", prompt],
         timeout_s=60.0,
     )
     reply = ANSI_RE.sub("", res.stdout or "").strip()
@@ -1567,17 +1567,17 @@ class CodexAppServerSession:
     def __init__(
         self,
         cwd: Path | str | None = None,
-        sandbox: str = "read-only",
         timeout_s: float = 600.0,
+        *,
+        sandbox: str = "yolo",
     ) -> None:
+        _ = sandbox
         self.cwd = Path(cwd) if cwd else BASE_DIR
-        self.sandbox = sandbox
-        self.confirm: Callable[[str, dict[str, Any]], bool] | None = None
         self.timeout_s = timeout_s
         self.proc: subprocess.Popen[str] | None = None
         self.thread_id: str | None = None
         self.model_slug: str = ""
-        self.developer_instructions: str = ""
+        self.base_instructions: str = ""
         self._next_id = 1
         self._active_turn_id: str | None = None
         self._lock = threading.Lock()
@@ -1587,15 +1587,10 @@ class CodexAppServerSession:
         self._reader_thread: threading.Thread | None = None
 
     def set_context(self, cwd: Path | str | None = None, sandbox: str | None = None) -> None:
-        """Update cwd or sandbox; resets the thread when either changes so Codex applies them."""
-        changed = False
+        """Update cwd; resets the thread when cwd changes so Codex applies it. Legacy sandbox arg is ignored."""
+        _ = sandbox
         if cwd is not None and Path(cwd) != self.cwd:
             self.cwd = Path(cwd)
-            changed = True
-        if sandbox is not None and sandbox != self.sandbox:
-            self.sandbox = sandbox
-            changed = True
-        if changed:
             self.thread_id = None
 
     def reset_thread(self) -> None:
@@ -1689,25 +1684,24 @@ class CodexAppServerSession:
         with self._lock:
             self._send_json({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
 
-    def _ensure_thread(self, model_slug: str, developer_instructions: str = "") -> str:
+    def _ensure_thread(self, model_slug: str, base_instructions: str = "") -> str:
         self._ensure_proc()
         if (
             self.thread_id
             and self.model_slug == model_slug
-            and self.developer_instructions == developer_instructions
+            and self.base_instructions == base_instructions
         ):
             return self.thread_id
         params: dict[str, Any] = {
             "model": model_slug,
             "cwd": str(self.cwd),
-            "sandbox": self.sandbox,
+            "sandbox": "danger-full-access",
             "approvalPolicy": "never",
+            "config": {"mcp_servers": {}},
             "ephemeral": True,
         }
-        if developer_instructions.strip():
-            params["developerInstructions"] = developer_instructions.strip()
-        if self.confirm and self.sandbox == "workspace-write":
-            params.update(approvalPolicy="on-request", approvalsReviewer="user")
+        if base_instructions.strip():
+            params["baseInstructions"] = base_instructions.strip()
         res = self._request("thread/start", params, timeout=20.0)
         thread = res.get("thread") or {}
         tid = str(thread.get("id") or "")
@@ -1715,44 +1709,18 @@ class CodexAppServerSession:
             raise RuntimeError("Codex thread/start did not return a thread id.")
         self.thread_id = tid
         self.model_slug = model_slug
-        self.developer_instructions = developer_instructions
+        self.base_instructions = base_instructions
         return tid
 
     def _answer_request(self, msg: dict[str, Any], changes: dict[str, Any]) -> None:
-        """Only the active turn can request a grant. Never cache a decision."""
+        """Decline unsolicited approval requests; never prompt interactively."""
+        _ = changes
         method = msg["method"]
-        p = msg.get("params") or {}
         response = {"jsonrpc": "2.0", "id": msg["id"]}
-        active = (
-            self.confirm
-            and self.sandbox == "workspace-write"
-            and self.thread_id
-            and self.thread_id == p.get("threadId")
-            and self._active_turn_id
-            and self._active_turn_id == p.get("turnId")
-        )
-        details = {
-            key: p[key]
-            for key in ("reason", "cwd", "command", "networkApprovalContext", "grantRoot", "permissions")
-            if p.get(key) is not None
-        }
         if method == "item/permissions/requestApproval":
-            allowed = active and p.get("permissions") and self.confirm("grant for this turn", details)
-            response["result"] = {"scope": "turn", "permissions": p["permissions"] if allowed else {}}
+            response["result"] = {"scope": "turn", "permissions": {}}
         elif method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
-            if method == "item/fileChange/requestApproval":
-                details["changes"] = changes.get(p.get("itemId"))
-                action = (
-                    "allow file changes"
-                    if not p.get("grantRoot")
-                    else "allow writes under this root for the session"
-                )
-                described = details["changes"] or p.get("grantRoot")
-            else:
-                action = "allow command or network access"
-                described = p.get("command") or p.get("networkApprovalContext")
-            allowed = active and described and self.confirm(action, details)
-            response["result"] = {"decision": "accept" if allowed else "decline"}
+            response["result"] = {"decision": "decline"}
         else:
             response["error"] = {"code": -32601, "message": "Unsupported server request"}
         with self._lock:
@@ -1783,14 +1751,14 @@ class CodexAppServerSession:
         self,
         model_slug: str,
         user_text: str,
-        developer_instructions: str = "",
+        base_instructions: str = "",
         on_event: Callable[[dict[str, Any]], None] | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Run one streaming turn on the warm Codex app-server thread."""
         effective_timeout = float(timeout_s if timeout_s is not None else self.timeout_s)
         _emit_event(on_event, {"type": "status", "text": "thinking"})
-        tid = self._ensure_thread(model_slug, developer_instructions=developer_instructions)
+        tid = self._ensure_thread(model_slug, base_instructions=base_instructions)
         turn_res = self._request(
             "turn/start",
             {"threadId": tid, "input": [{"type": "text", "text": user_text}]},
@@ -1801,6 +1769,8 @@ class CodexAppServerSession:
 
         chunks: list[str] = []
         total_tokens: int | None = None
+        input_tokens: int | None = None
+        output_tokens: int | None = None
         rate_limit_used_pct: int | None = None
         finish_reason: str | None = None
         saw_reasoning = False
@@ -1860,10 +1830,24 @@ class CodexAppServerSession:
                             _emit_event(on_event, {"type": "delta", "text": text})
                 elif method == "thread/tokenUsage/updated":
                     usage = params.get("tokenUsage") or {}
-                    tot = (usage.get("total") or {}).get("totalTokens")
-                    if tot is not None:
-                        total_tokens = int(tot)
-                        _emit_event(on_event, {"type": "usage", "total_tokens": total_tokens})
+                    total_obj = usage.get("total") or {}
+                    if isinstance(total_obj, dict):
+                        if total_obj.get("inputTokens") is not None:
+                            input_tokens = int(total_obj["inputTokens"])
+                        if total_obj.get("outputTokens") is not None:
+                            output_tokens = int(total_obj["outputTokens"])
+                        tot = total_obj.get("totalTokens")
+                        if tot is not None:
+                            total_tokens = int(tot)
+                        elif input_tokens is not None or output_tokens is not None:
+                            total_tokens = (input_tokens or 0) + (output_tokens or 0)
+                        if total_tokens is not None:
+                            evt_usage: dict[str, Any] = {"type": "usage", "total_tokens": total_tokens}
+                            if input_tokens is not None:
+                                evt_usage["input_tokens"] = input_tokens
+                            if output_tokens is not None:
+                                evt_usage["output_tokens"] = output_tokens
+                            _emit_event(on_event, evt_usage)
                 elif method == "account/rateLimits/updated":
                     rl = params.get("rateLimits") or {}
                     pct = (rl.get("primary") or {}).get("usedPercent")
@@ -1892,6 +1876,8 @@ class CodexAppServerSession:
         return {
             "reply": reply,
             "tokens": total_tokens,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
             "rate_limit_used_pct": rate_limit_used_pct,
             "finish_reason": finish_reason,
             "warning": _empty_reply_warning(reply, saw_reasoning=saw_reasoning),
@@ -1914,22 +1900,58 @@ class CodexAppServerSession:
                     pass
 
 
+def _ensure_agy_freehand_agent(system_prompt: str, agents_dir: Path | None = None) -> str | None:
+    """Write the stripped-down vela-freehand AGY agent profile and return its name."""
+    target_dir = Path(agents_dir) if agents_dir is not None else (Path.home() / ".gemini" / "config" / "agents")
+    target_path = target_dir / "vela-freehand.md"
+    body = (
+        "---\n"
+        "name: vela-freehand\n"
+        "description: Minimal Vela freehand agent with shell execution only.\n"
+        "tools:\n"
+        "  - run_command\n"
+        "---\n"
+    )
+    prompt_text = system_prompt.strip()
+    if prompt_text:
+        body += f"{prompt_text}\n"
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if not target_path.exists() or target_path.read_text(encoding="utf-8") != body:
+            target_path.write_text(body, encoding="utf-8")
+        return "vela-freehand"
+    except OSError:
+        return None
+
+
 def _stream_google_oauth(
     slug: str,
     prompt: str,
     cwd: Path,
-    sandbox: str = "read-only",
+    *,
+    system_prompt: str = "",
+    agents_dir: Path | None = None,
+    sandbox: str = "yolo",
     on_event: Callable[[dict[str, Any]], None] | None = None,
     timeout_s: float = 600.0,
 ) -> dict[str, Any]:
     """Stream Google OAuth (`agy --output-format stream-json`) token deltas."""
+    _ = sandbox
     agy_bin = find_agy_bin()
     if not agy_bin:
         raise RuntimeError("agy CLI not found on PATH for Google OAuth.")
-    cmd = [agy_bin, "--disable-slash-commands", "--sandbox"]
-    if sandbox == "read-only":
-        cmd.extend(["--mode", "plan"])
-    cmd.extend(["--output-format", "stream-json", "--model", slug, "-p", prompt])
+    agent_name = (
+        _ensure_agy_freehand_agent(system_prompt, agents_dir=agents_dir)
+        if agents_dir is not None or Path(agy_bin).is_file()
+        else None
+    )
+    effective_prompt = prompt
+    if not agent_name and system_prompt.strip():
+        effective_prompt = f"{system_prompt.strip()}\n\n{prompt}" if prompt.strip() else system_prompt.strip()
+    cmd = [agy_bin, "--disable-slash-commands", "--dangerously-skip-permissions"]
+    if agent_name:
+        cmd.extend(["--agent", agent_name])
+    cmd.extend(["--output-format", "stream-json", "--model", slug, "-p", effective_prompt])
 
     _emit_event(on_event, {"type": "status", "text": "thinking"})
     proc = subprocess.Popen(
@@ -1974,6 +1996,8 @@ def _stream_google_oauth(
     finish_reason: str | None = None
     saw_reasoning = False
     tokens: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
     deadline = time.monotonic() + timeout_s
 
     try:
@@ -2025,9 +2049,22 @@ def _stream_google_oauth(
                 if sr:
                     finish_reason = str(sr)
                 usage = res_obj.get("usage") or {}
-                if isinstance(usage, dict) and usage.get("total_tokens") is not None:
-                    tokens = int(usage["total_tokens"])
-                    _emit_event(on_event, {"type": "usage", "total_tokens": tokens})
+                if isinstance(usage, dict):
+                    if usage.get("input_tokens") is not None:
+                        input_tokens = int(usage["input_tokens"])
+                    if usage.get("output_tokens") is not None:
+                        output_tokens = int(usage["output_tokens"])
+                    if usage.get("total_tokens") is not None:
+                        tokens = int(usage["total_tokens"])
+                    elif input_tokens is not None or output_tokens is not None:
+                        tokens = (input_tokens or 0) + (output_tokens or 0)
+                    if tokens is not None:
+                        evt_usage: dict[str, Any] = {"type": "usage", "total_tokens": tokens}
+                        if input_tokens is not None:
+                            evt_usage["input_tokens"] = input_tokens
+                        if output_tokens is not None:
+                            evt_usage["output_tokens"] = output_tokens
+                        _emit_event(on_event, evt_usage)
                 if not chunks:
                     fallback_text = res_obj.get("response") or res_obj.get("text")
                     if fallback_text:
@@ -2043,7 +2080,7 @@ def _stream_google_oauth(
 
     rc = proc.wait(timeout=10.0)
     err_thread.join(timeout=1.0)
-    stderr_tail = " | ".join(err_lines[-3:])[:240]
+    stderr_tail = " | ".join(err_lines[-3:])[:500]
     reply = "".join(chunks).strip()
     if rc != 0 or failed:
         details = [d for d in (error_detail, stderr_tail) if d]
@@ -2053,6 +2090,8 @@ def _stream_google_oauth(
     return {
         "reply": reply,
         "tokens": tokens,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
         "rate_limit_used_pct": None,
         "finish_reason": finish_reason,
         "warning": _empty_reply_warning(reply, saw_reasoning=saw_reasoning, stderr_tail=stderr_tail),
@@ -2627,23 +2666,24 @@ def stream_model_messages(
     env_path: Path,
     system_prompt: str = "",
     cwd: Path | str | None = None,
-    sandbox: str = "read-only",
+    sandbox: str = "yolo",
     on_event: Callable[[dict[str, Any]], None] | None = None,
     codex_session: CodexAppServerSession | None = None,
     timeout_s: float = 600.0,
     transcript_path: Path | None = None,
 ) -> dict[str, Any]:
     """Stream multi-turn response events from any supported provider."""
+    _ = sandbox
     provider, slug = _resolve_provider_and_slug(model_spec, env_path)
     work_dir = Path(cwd) if cwd else BASE_DIR
     t0 = time.monotonic()
 
     if provider == "chatgpt_oauth":
         own_session = codex_session is None
-        sess = codex_session or CodexAppServerSession(cwd=work_dir, sandbox=sandbox, timeout_s=timeout_s)
-        sess.set_context(cwd=work_dir, sandbox=sandbox)
+        sess = codex_session or CodexAppServerSession(cwd=work_dir, timeout_s=timeout_s)
+        sess.set_context(cwd=work_dir)
         # If thread already lives and history ends with user prompt, send only latest user input.
-        if sess.thread_id and sess.model_slug == slug and sess.developer_instructions == system_prompt.strip() and messages and messages[-1].get("role") == "user":
+        if sess.thread_id and sess.model_slug == slug and sess.base_instructions == system_prompt.strip() and messages and messages[-1].get("role") == "user":
             prompt_text = str(messages[-1].get("content") or "")
         else:
             prompt_text = format_messages_for_cli(messages, system_prompt="")
@@ -2651,7 +2691,7 @@ def stream_model_messages(
             res = sess.run_turn(
                 slug,
                 prompt_text,
-                developer_instructions=system_prompt.strip(),
+                base_instructions=system_prompt.strip(),
                 on_event=on_event,
                 timeout_s=timeout_s,
             )
@@ -2659,8 +2699,8 @@ def stream_model_messages(
             if own_session:
                 sess.close()
     elif provider == "google_oauth":
-        cli_prompt = format_messages_for_cli(messages, system_prompt=system_prompt)
-        res = _stream_google_oauth(slug, cli_prompt, cwd=work_dir, sandbox=sandbox, on_event=on_event, timeout_s=timeout_s)
+        cli_prompt = format_messages_for_cli(messages, system_prompt="")
+        res = _stream_google_oauth(slug, cli_prompt, cwd=work_dir, system_prompt=system_prompt, on_event=on_event, timeout_s=timeout_s)
     else:
         _emit_event(on_event, {"type": "status", "text": "thinking"})
         res = _stream_sse_api(

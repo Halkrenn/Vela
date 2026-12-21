@@ -368,3 +368,234 @@ class SseBashLoopTests(unittest.TestCase):
         self.assertEqual(r2_contents[2]["role"], "user")
         self.assertEqual(r2_contents[2]["parts"][0]["functionResponse"]["name"], "bash")
         self.assertIn("file.txt", r2_contents[2]["parts"][0]["functionResponse"]["response"]["output"])
+
+
+class OAuthYoloTests(unittest.TestCase):
+    def _fake_agy_popen(self, stdout_lines: list[str], stderr_text: str = "", returncode: int = 0):
+        import io
+
+        proc = mock.Mock()
+        proc.stdout = io.StringIO("".join(stdout_lines))
+        proc.stderr = io.StringIO(stderr_text)
+        proc.returncode = returncode
+        proc.poll.return_value = returncode
+        proc.wait.return_value = returncode
+        return proc
+
+    def test_ensure_agy_freehand_agent_writes_minimal_profile_and_handles_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agents_dir = root / "agents"
+            name = providers._ensure_agy_freehand_agent("Custom system prompt", agents_dir=agents_dir)
+            self.assertEqual(name, "vela-freehand")
+            agent_file = agents_dir / "vela-freehand.md"
+            self.assertTrue(agent_file.is_file())
+            content = agent_file.read_text(encoding="utf-8")
+            self.assertIn("name: vela-freehand", content)
+            self.assertIn("tools:\n  - run_command", content)
+            self.assertIn("Custom system prompt", content)
+
+            # Re-running with identical prompt keeps working cleanly.
+            self.assertEqual(
+                providers._ensure_agy_freehand_agent("Custom system prompt", agents_dir=agents_dir),
+                "vela-freehand",
+            )
+            self.assertEqual(agent_file.read_text(encoding="utf-8"), content)
+
+            # Passing a regular file path triggers OSError on mkdir and returns None.
+            blocker = root / "not-a-dir"
+            blocker.write_text("x", encoding="utf-8")
+            self.assertIsNone(providers._ensure_agy_freehand_agent("Custom", agents_dir=blocker))
+
+    def test_stream_google_oauth_uses_yolo_agent_and_extracts_usage_and_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agents_dir = root / "agents"
+            ok_lines = [
+                json.dumps({"event": "step_update", "step_update": {"text_delta": "Hello"}}) + "\n",
+                json.dumps({
+                    "event": "result",
+                    "result": {"usage": {"input_tokens": 120, "output_tokens": 45}},
+                }) + "\n",
+            ]
+            ok_proc = self._fake_agy_popen(ok_lines, stderr_text="", returncode=0)
+            events = []
+            with mock.patch.object(providers, "find_agy_bin", return_value="agy"), \
+                 mock.patch.object(providers.subprocess, "Popen", return_value=ok_proc) as m_popen:
+                res = providers._stream_google_oauth(
+                    "gemini-test",
+                    "user msg",
+                    root,
+                    system_prompt="SYS_ONLY_IN_AGENT",
+                    agents_dir=agents_dir,
+                    on_event=events.append,
+                )
+
+            cmd = m_popen.call_args.args[0]
+            self.assertIn("--disable-slash-commands", cmd)
+            self.assertIn("--dangerously-skip-permissions", cmd)
+            self.assertIn("--agent", cmd)
+            self.assertEqual(cmd[cmd.index("--agent") + 1], "vela-freehand")
+            self.assertNotIn("--sandbox", cmd)
+            self.assertNotIn("--mode", cmd)
+            self.assertNotIn("plan", cmd)
+            prompt_arg = cmd[cmd.index("-p") + 1]
+            self.assertEqual(prompt_arg, "user msg")
+            self.assertNotIn("SYS_ONLY_IN_AGENT", prompt_arg)
+            self.assertEqual(res["reply"], "Hello")
+            self.assertEqual(res["input_tokens"], 120)
+            self.assertEqual(res["output_tokens"], 45)
+            self.assertEqual(res["tokens"], 165)
+
+            long_err = "E" * 400
+            fail_proc = self._fake_agy_popen([], stderr_text=long_err + "\n", returncode=1)
+            with mock.patch.object(providers, "find_agy_bin", return_value="agy"), \
+                 mock.patch.object(providers.subprocess, "Popen", return_value=fail_proc):
+                with self.assertRaises(RuntimeError) as ctx:
+                    providers._stream_google_oauth(
+                        "gemini-test",
+                        "user msg",
+                        root,
+                        system_prompt="SYS_ONLY_IN_AGENT",
+                        agents_dir=agents_dir,
+                    )
+            self.assertIn(long_err, str(ctx.exception))
+
+    def test_stream_google_oauth_falls_back_when_agent_write_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = self._fake_agy_popen(
+                [json.dumps({"event": "step_update", "step_update": {"text_delta": "ok"}}) + "\n"]
+            )
+            with mock.patch.object(providers, "find_agy_bin", return_value="agy"), \
+                 mock.patch.object(providers, "_ensure_agy_freehand_agent", return_value=None), \
+                 mock.patch.object(providers.subprocess, "Popen", return_value=proc) as m_popen:
+                res = providers._stream_google_oauth(
+                    "gemini-test",
+                    "user msg",
+                    root,
+                    system_prompt="FALLBACK_SYS",
+                    agents_dir=root / "agents",
+                )
+            cmd = m_popen.call_args.args[0]
+            self.assertIn("--dangerously-skip-permissions", cmd)
+            self.assertNotIn("--agent", cmd)
+            self.assertNotIn("--sandbox", cmd)
+            self.assertNotIn("--mode", cmd)
+            prompt_arg = cmd[cmd.index("-p") + 1]
+            self.assertIn("FALLBACK_SYS", prompt_arg)
+            self.assertIn("user msg", prompt_arg)
+            self.assertEqual(res["reply"], "ok")
+
+    def test_stream_google_oauth_skips_default_agent_write_for_nonexistent_mock_bin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc1 = self._fake_agy_popen(
+                [json.dumps({"event": "step_update", "step_update": {"text_delta": "ok"}}) + "\n"]
+            )
+            with mock.patch.object(providers, "find_agy_bin", return_value="agy"), \
+                 mock.patch.object(providers, "_ensure_agy_freehand_agent", return_value="vela-freehand") as m_agent, \
+                 mock.patch.object(providers.subprocess, "Popen", return_value=proc1) as m_popen:
+                providers._stream_google_oauth("gemini-test", "user msg", root, system_prompt="SYS")
+            m_agent.assert_not_called()
+            cmd1 = m_popen.call_args.args[0]
+            self.assertNotIn("--agent", cmd1)
+            self.assertIn("SYS", cmd1[cmd1.index("-p") + 1])
+
+            fake_bin = root / "agy.exe"
+            fake_bin.write_text("", encoding="utf-8")
+            proc2 = self._fake_agy_popen(
+                [json.dumps({"event": "step_update", "step_update": {"text_delta": "ok"}}) + "\n"]
+            )
+            with mock.patch.object(providers, "find_agy_bin", return_value=str(fake_bin)), \
+                 mock.patch.object(providers, "_ensure_agy_freehand_agent", return_value="vela-freehand") as m_agent, \
+                 mock.patch.object(providers.subprocess, "Popen", return_value=proc2) as m_popen:
+                providers._stream_google_oauth("gemini-test", "user msg", root, system_prompt="SYS")
+            m_agent.assert_called_once_with("SYS", agents_dir=None)
+            cmd2 = m_popen.call_args.args[0]
+            self.assertIn("--agent", cmd2)
+            self.assertNotIn("SYS", cmd2[cmd2.index("-p") + 1])
+
+    def test_stream_model_messages_google_oauth_avoids_duplicating_system_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            with mock.patch.object(
+                providers,
+                "_stream_google_oauth",
+                return_value={"reply": "hi", "tokens": 10, "input_tokens": 6, "output_tokens": 4},
+            ) as m_stream:
+                res = providers.stream_model_messages(
+                    "google_oauth:gemini-test",
+                    [{"role": "user", "content": "hello"}],
+                    env_path,
+                    system_prompt="SYS_PROMPT",
+                    cwd=root,
+                )
+            self.assertEqual(m_stream.call_args.args[1], "hello")
+            self.assertEqual(m_stream.call_args.kwargs["system_prompt"], "SYS_PROMPT")
+            self.assertEqual(res["input_tokens"], 6)
+            self.assertEqual(res["output_tokens"], 4)
+
+    def test_codex_app_server_uses_yolo_base_instructions_and_extracts_io_tokens(self) -> None:
+        from test_providers import _FakePipePopen
+
+        starts = []
+
+        def rpc(msg):
+            method = msg.get("method")
+            req_id = msg.get("id")
+            if method == "initialize":
+                return [{"id": req_id, "result": {}}]
+            if method == "thread/start":
+                starts.append(msg["params"])
+                return [{"id": req_id, "result": {"thread": {"id": "thr_yolo"}}}]
+            if method == "turn/start":
+                return [
+                    {"id": req_id, "result": {"turn": {"id": "turn_1"}}},
+                    {"method": "item/agentMessage/delta", "params": {"delta": "Done"}},
+                    {
+                        "method": "thread/tokenUsage/updated",
+                        "params": {"tokenUsage": {"total": {"totalTokens": 300, "inputTokens": 210, "outputTokens": 90}}},
+                    },
+                    {"method": "turn/completed", "params": {"turn": {"status": "completed"}}},
+                ]
+            return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = providers.CodexAppServerSession(cwd=root)
+            with mock.patch.object(providers, "find_codex_bin", return_value="fake-codex"), \
+                 mock.patch.object(providers.subprocess, "Popen", return_value=_FakePipePopen(rpc)):
+                res = session.run_turn("gpt-test", "hi", base_instructions="Be freehand")
+                session.set_context(sandbox="read-only")
+                self.assertEqual(session.thread_id, "thr_yolo")
+                session.close()
+
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]["sandbox"], "danger-full-access")
+        self.assertEqual(starts[0]["approvalPolicy"], "never")
+        self.assertEqual(starts[0]["baseInstructions"], "Be freehand")
+        self.assertEqual(starts[0]["config"], {"mcp_servers": {}})
+        self.assertNotIn("developerInstructions", starts[0])
+        self.assertNotIn("approvalsReviewer", starts[0])
+        self.assertEqual(res["tokens"], 300)
+        self.assertEqual(res["input_tokens"], 210)
+        self.assertEqual(res["output_tokens"], 90)
+
+    def test_oneshot_oauth_calls_use_yolo_flags(self) -> None:
+        fake_res = mock.Mock(returncode=0, stdout="ok", stderr="")
+        with mock.patch.object(providers, "find_codex_bin", return_value="codex"), \
+             mock.patch.object(providers, "_run_cli", return_value=fake_res) as m_run:
+            self.assertEqual(providers._call_chatgpt_oauth("gpt-test", "hi"), "ok")
+        codex_cmd = m_run.call_args.args[0]
+        self.assertEqual(codex_cmd[codex_cmd.index("-s") + 1], "danger-full-access")
+        self.assertNotIn("read-only", codex_cmd)
+
+        with mock.patch.object(providers, "find_agy_bin", return_value="agy"), \
+             mock.patch.object(providers, "_run_cli", return_value=fake_res) as m_run:
+            self.assertEqual(providers._call_google_oauth("gemini-test", "hi"), "ok")
+        agy_cmd = m_run.call_args.args[0]
+        self.assertIn("--dangerously-skip-permissions", agy_cmd)
+        self.assertNotIn("--mode", agy_cmd)
+        self.assertNotIn("plan", agy_cmd)

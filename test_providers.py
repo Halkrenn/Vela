@@ -442,8 +442,11 @@ class TestStreaming(unittest.TestCase):
             session.run()
         self.assertEqual([turn["threadId"] for turn in turns], ["1", "1", "2"])
         self.assertNotIn("Found failure", turns[1]["input"][0]["text"])
-        self.assertEqual([s["developerInstructions"] for s in starts], [vela.TASK_PROMPT, vela.SYSTEM_PROMPT])
-        self.assertTrue(all(s["sandbox"] == "read-only" for s in starts))
+        self.assertEqual([s["baseInstructions"] for s in starts], [vela.TASK_PROMPT, vela.SYSTEM_PROMPT])
+        self.assertTrue(all("developerInstructions" not in s for s in starts))
+        self.assertTrue(all(s["sandbox"] == "danger-full-access" for s in starts))
+        self.assertTrue(all(s["approvalPolicy"] == "never" for s in starts))
+        self.assertTrue(all(s["config"] == {"mcp_servers": {}} for s in starts))
 
     def test_interrupted_codex_turn_discards_partial_reply(self):
         for end in ({"_eof": True}, {"method": "turn/completed", "params": {"turn": {"status": "interrupted"}}}):

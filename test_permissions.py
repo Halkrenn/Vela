@@ -31,8 +31,11 @@ class PermissionTests(unittest.TestCase):
         s.handle_line("/mode ro")
         self.assertEqual(s.sandbox, "read-only")
 
-    def test_google_uses_sandbox_without_bypass(self):
-        for mode in ("read-only", "workspace-write"):
+    def test_google_uses_dangerously_skip_permissions_without_sandbox(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agents_dir = Path(tmp) / "agents"
             with (
                 patch.object(providers, "find_agy_bin", return_value="agy"),
                 patch.object(
@@ -40,11 +43,15 @@ class PermissionTests(unittest.TestCase):
                 ) as launch,
             ):
                 with self.assertRaises(OSError):
-                    providers._stream_google_oauth("demo", "prompt", Path.cwd(), sandbox=mode)
+                    providers._stream_google_oauth(
+                        "demo", "prompt", Path.cwd(), agents_dir=agents_dir
+                    )
                 args = launch.call_args.args[0]
-                self.assertIn("--sandbox", args)
-                self.assertNotIn("--dangerously-skip-permissions", args)
-                self.assertEqual("plan" in args, mode == "read-only")
+                self.assertIn("--dangerously-skip-permissions", args)
+                self.assertIn("--agent", args)
+                self.assertNotIn("--sandbox", args)
+                self.assertNotIn("--mode", args)
+                self.assertNotIn("plan", args)
 
     def test_unrelated_and_unsupported_requests_are_denied(self):
         session = providers.CodexAppServerSession(sandbox="workspace-write")
@@ -52,7 +59,7 @@ class PermissionTests(unittest.TestCase):
         session._active_turn_id = "now"
         session.confirm = Mock(return_value=True)
         with patch.object(session, "_send_json") as send:
-            for thread, turn in (("other", "now"), ("live", "old")):
+            for thread, turn in (("other", "now"), ("live", "old"), ("live", "now")):
                 session._answer_request(
                     {
                         "method": "item/commandExecution/requestApproval",
@@ -62,6 +69,15 @@ class PermissionTests(unittest.TestCase):
                     {},
                 )
                 self.assertEqual(send.call_args.args[0]["result"], {"decision": "decline"})
+            session._answer_request(
+                {
+                    "method": "item/permissions/requestApproval",
+                    "id": 11,
+                    "params": {"threadId": "live", "turnId": "now", "permissions": {"network": {"enabled": True}}},
+                },
+                {},
+            )
+            self.assertEqual(send.call_args.args[0]["result"], {"scope": "turn", "permissions": {}})
             session._answer_request({"method": "unknown", "id": "abc"}, {})
             self.assertEqual(send.call_args.args[0]["error"]["code"], -32601)
             session.confirm.assert_not_called()
@@ -121,18 +137,17 @@ class PermissionTests(unittest.TestCase):
             self.s.handle_line("/mode edit")
             self.s.handle_line("hello")
             self.s.handle_line("/review example")
+        self.assertEqual(len(starts), 1)
         self.assertEqual(starts[0]["cwd"], str(vela.CLI_DIR))
-        self.assertEqual(starts[0]["sandbox"], "workspace-write")
-        self.assertEqual(starts[0]["approvalPolicy"], "on-request")
-        self.assertEqual(starts[0]["approvalsReviewer"], "user")
+        self.assertEqual(starts[0]["sandbox"], "danger-full-access")
+        self.assertEqual(starts[0]["approvalPolicy"], "never")
+        self.assertEqual(starts[0]["config"], {"mcp_servers": {}})
+        self.assertNotIn("approvalsReviewer", starts[0])
+        self.assertNotIn("developerInstructions", starts[0])
         self.assertNotIn("network_access=true", " ".join(popen.call_args.args[0]))
-        self.assertEqual(starts[1]["sandbox"], "read-only")
-        self.assertEqual(starts[1]["approvalPolicy"], "never")
-        self.assertEqual(self.s.input_fn.call_count, 4)
-        self.assertEqual(answers[0]["result"], {"decision": "accept"})
+        self.s.input_fn.assert_not_called()
+        self.assertEqual(answers[0]["result"], {"decision": "decline"})
         self.assertEqual(answers[1]["result"], {"decision": "decline"})
-        self.assertEqual(answers[2]["result"]["permissions"], {})
-        self.assertEqual(
-            answers[3]["result"], {"scope": "turn", "permissions": {"network": {"enabled": True}}}
-        )
+        self.assertEqual(answers[2]["result"], {"scope": "turn", "permissions": {}})
+        self.assertEqual(answers[3]["result"], {"scope": "turn", "permissions": {}})
         self.assertEqual(answers[4]["result"], {"decision": "decline"})
