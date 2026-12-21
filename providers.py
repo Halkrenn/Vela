@@ -35,6 +35,15 @@ GLOG_RE = re.compile(r"^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 BASH_MAX_OUTPUT_CHARS = 30_000
 BASH_TOOL_DESCRIPTION = "Execute a bash command in the workspace directory."
+MAX_TOOL_ROUNDS = 64
+BASH_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "command": {"type": "string", "description": "Shell command to run."},
+        "timeout_seconds": {"type": "integer", "description": "Timeout in seconds (1-86400, default 120)."},
+    },
+    "required": ["command"],
+}
 _bash_probe_cache: dict[str, bool] = {}
 LEGACY_GOOGLE_OAUTH_SLUGS = {
     "gemini-4-neon": "gemini-4-neon-medium",
@@ -2087,6 +2096,121 @@ def _iter_sse_json(
         raise RuntimeError(f"HTTP {exc.code} from {urllib.parse.urlsplit(url).hostname}") from exc
 
 
+def load_valid_transcript(path: Path | None) -> list[dict[str, str]] | None:
+    """Load and validate a non-empty transcript JSON list of user/assistant messages."""
+    if path is None:
+        return None
+    try:
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, list) or not data:
+        return None
+    out: list[dict[str, str]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            return None
+        role = item.get("role")
+        content = item.get("content")
+        if not isinstance(role, str) or not isinstance(content, str):
+            return None
+        role_norm = role.strip().lower()
+        if role_norm not in ("user", "assistant") or not content.strip():
+            return None
+        out.append({"role": role_norm, "content": content})
+    return out or None
+
+
+def _read_raw_transcript(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    try:
+        return path.read_text(encoding="utf-8") if path.exists() else None
+    except OSError:
+        return None
+
+
+def _parse_tool_args(raw_args: str | None, preset: Any = None) -> tuple[dict[str, Any] | None, str | None]:
+    if raw_args is not None and raw_args != "":
+        try:
+            parsed = json.loads(raw_args)
+        except (json.JSONDecodeError, TypeError):
+            return None, "[tool_error: invalid JSON arguments]"
+        if not isinstance(parsed, dict):
+            return None, "[tool_error: invalid JSON arguments]"
+        return parsed, None
+    if preset is not None:
+        if isinstance(preset, dict):
+            return preset, None
+        return None, "[tool_error: invalid JSON arguments]"
+    return {}, None
+
+
+def _execute_bash_call(
+    name: str,
+    raw_args: str | None,
+    preset: Any,
+    cwd: Path,
+    on_event: Callable[[dict[str, Any]], None] | None,
+) -> tuple[dict[str, Any], str, bool]:
+    parsed, err = _parse_tool_args(raw_args, preset)
+    if err is not None:
+        return {}, err, True
+    assert parsed is not None
+    if name != "bash":
+        return parsed, f"[tool_error: unknown tool {name}]", True
+    command = parsed.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return parsed, "[tool_error: missing required 'command' string]", True
+    out = _run_bash_tool(
+        command,
+        cwd,
+        timeout_seconds=parsed.get("timeout_seconds", 120),
+        on_event=on_event,
+    )
+    return parsed, out, False
+
+
+def _build_anthropic_messages(
+    messages: list[dict[str, str]],
+    system_prompt: str,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    sys_parts = [system_prompt.strip()] if system_prompt.strip() else []
+    api_msgs: list[dict[str, Any]] = []
+    for msg in messages:
+        role = str(msg.get("role") or "user").strip().lower()
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            continue
+        if role == "system":
+            if not system_prompt.strip():
+                sys_parts.append(content)
+            continue
+        api_msgs.append({"role": "assistant" if role == "assistant" else "user", "content": content})
+    return sys_parts, api_msgs
+
+
+def _build_gemini_contents(
+    messages: list[dict[str, str]],
+    system_prompt: str,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    sys_parts = [system_prompt.strip()] if system_prompt.strip() else []
+    contents: list[dict[str, Any]] = []
+    for msg in messages:
+        role = str(msg.get("role") or "user").strip().lower()
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            continue
+        if role == "system":
+            if not system_prompt.strip():
+                sys_parts.append(content)
+            continue
+        contents.append({"role": "model" if role == "assistant" else "user", "parts": [{"text": content}]})
+    return sys_parts, contents
+
+
 def _stream_sse_api(
     provider: str,
     slug: str,
@@ -2095,24 +2219,82 @@ def _stream_sse_api(
     system_prompt: str = "",
     on_event: Callable[[dict[str, Any]], None] | None = None,
     timeout_s: float = 600.0,
+    cwd: Path | None = None,
+    transcript_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Stream SSE text deltas and usage from OpenRouter, OpenAI, Gemini, or Anthropic APIs."""
-    chunks: list[str] = []
-    tokens: int | None = None
-    usd: float | None = None
+    """Stream SSE text deltas, bash tool loops, and usage from API providers."""
+    if provider not in ("openrouter", "openai_api", "gemini_api", "anthropic_api"):
+        raise ValueError(f"Unsupported provider: {provider}")
+
+    work_dir = Path(cwd) if cwd else BASE_DIR
+    base_messages: list[dict[str, str]] = list(messages)
+    active_suffix: list[dict[str, Any]] = []
+    last_raw_transcript = _read_raw_transcript(transcript_path)
+    reloaded_transcript: list[dict[str, str]] | None = None
+
+    all_chunks: list[str] = []
+    agg_tokens: int | None = None
+    agg_in_tokens = 0
+    agg_out_tokens = 0
+    agg_usd: float | None = None
     finish_reason: str | None = None
     saw_reasoning = False
+    loop_warning = ""
 
-    def _push_delta(text: str) -> None:
-        if text:
-            chunks.append(text)
-            _emit_event(on_event, {"type": "delta", "text": text})
+    def _maybe_reload_transcript() -> None:
+        nonlocal base_messages, last_raw_transcript, reloaded_transcript
+        if transcript_path is None:
+            return
+        raw_now = _read_raw_transcript(transcript_path)
+        if raw_now is None or raw_now == last_raw_transcript:
+            return
+        last_raw_transcript = raw_now
+        parsed = load_valid_transcript(transcript_path)
+        if parsed is not None:
+            base_messages = parsed
+            reloaded_transcript = parsed
 
-    def _push_tokens(tok: int | None) -> None:
-        nonlocal tokens
-        if tok is not None:
-            tokens = int(tok)
-            _emit_event(on_event, {"type": "usage", "total_tokens": tokens})
+    def _emit_usage(r_total: int | None, r_in: int | None, r_out: int | None) -> None:
+        eff_r_total = r_total
+        if eff_r_total is None and (r_in is not None or r_out is not None):
+            eff_r_total = (r_in or 0) + (r_out or 0)
+        if eff_r_total is not None:
+            _emit_event(
+                on_event,
+                {
+                    "type": "usage",
+                    "total_tokens": (agg_tokens or 0) + eff_r_total,
+                    "input_tokens": agg_in_tokens + (r_in or 0),
+                    "output_tokens": agg_out_tokens + (r_out or 0),
+                },
+            )
+
+    def _commit_round_usage(
+        r_total: int | None,
+        r_in: int | None,
+        r_out: int | None,
+        r_usd: float | None,
+    ) -> None:
+        nonlocal agg_tokens, agg_in_tokens, agg_out_tokens, agg_usd
+        eff_r_total = r_total
+        if eff_r_total is None and (r_in is not None or r_out is not None):
+            eff_r_total = (r_in or 0) + (r_out or 0)
+        if eff_r_total is not None:
+            agg_tokens = (agg_tokens or 0) + eff_r_total
+        if r_in is not None:
+            agg_in_tokens += r_in
+        if r_out is not None:
+            agg_out_tokens += r_out
+        if r_usd is not None:
+            agg_usd = (agg_usd or 0.0) + r_usd
+
+    def _append_round_text(round_chunks: list[str]) -> str:
+        round_text = "".join(round_chunks)
+        if round_text.strip():
+            if all_chunks and not all_chunks[-1].endswith(("\n", " ", "\t")):
+                all_chunks.append("\n")
+            all_chunks.append(round_text)
+        return round_text
 
     if provider in ("openrouter", "openai_api"):
         is_or = provider == "openrouter"
@@ -2123,127 +2305,319 @@ def _stream_sse_api(
         headers = {"Authorization": f"Bearer {key}"}
         if is_or:
             headers.update({"HTTP-Referer": "https://localhost", "X-Title": "Vela CLI"})
-        payload = {
-            "model": slug,
-            "messages": _normalize_chat_messages(messages, system_prompt=system_prompt),
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-        for obj in _iter_sse_json(url, headers=headers, payload=payload, timeout_s=timeout_s):
-            choices = obj.get("choices") or []
-            if choices and isinstance(choices[0], dict):
-                delta_obj = choices[0].get("delta") or {}
-                if delta_obj.get("reasoning") or delta_obj.get("reasoning_content"):
-                    saw_reasoning = True
-                    _emit_event(on_event, {"type": "status", "text": "thinking"})
-                delta = delta_obj.get("content")
-                if delta:
-                    _push_delta(str(delta))
-                fr = choices[0].get("finish_reason")
-                if fr:
-                    finish_reason = str(fr)
-            usage = obj.get("usage")
-            if isinstance(usage, dict) and usage:
-                _push_tokens(usage.get("total_tokens"))
-                if usage.get("cost") is not None:
-                    usd = float(usage["cost"])
+        tools_payload = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": BASH_TOOL_DESCRIPTION,
+                    "parameters": BASH_JSON_SCHEMA,
+                },
+            }
+        ]
+        for round_idx in range(MAX_TOOL_ROUNDS):
+            round_chunks: list[str] = []
+            round_total: int | None = None
+            round_in: int | None = None
+            round_out: int | None = None
+            round_usd: float | None = None
+            round_finish: str | None = None
+            tc_by_index: dict[int, dict[str, Any]] = {}
+
+            payload: dict[str, Any] = {
+                "model": slug,
+                "messages": _normalize_chat_messages(base_messages, system_prompt=system_prompt) + active_suffix,
+                "tools": tools_payload,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            for obj in _iter_sse_json(url, headers=headers, payload=payload, timeout_s=timeout_s):
+                choices = obj.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    delta_obj = choices[0].get("delta") or {}
+                    if delta_obj.get("reasoning") or delta_obj.get("reasoning_content"):
+                        saw_reasoning = True
+                        _emit_event(on_event, {"type": "status", "text": "thinking"})
+                    delta = delta_obj.get("content")
+                    if delta:
+                        text = str(delta)
+                        round_chunks.append(text)
+                        _emit_event(on_event, {"type": "delta", "text": text})
+                    for tc in delta_obj.get("tool_calls") or []:
+                        if not isinstance(tc, dict):
+                            continue
+                        raw_idx = tc.get("index")
+                        idx = 0 if raw_idx is None else int(raw_idx)
+                        entry = tc_by_index.setdefault(idx, {"id": "", "name": "", "arg_parts": []})
+                        if tc.get("id"):
+                            entry["id"] = str(tc["id"])
+                        fn = tc.get("function") or {}
+                        if isinstance(fn, dict):
+                            if fn.get("name"):
+                                entry["name"] += str(fn["name"])
+                            if fn.get("arguments") is not None:
+                                entry["arg_parts"].append(str(fn["arguments"]))
+                    fr = choices[0].get("finish_reason")
+                    if fr:
+                        round_finish = str(fr)
+                usage = obj.get("usage")
+                if isinstance(usage, dict) and usage:
+                    if usage.get("total_tokens") is not None:
+                        round_total = int(usage["total_tokens"])
+                    if usage.get("prompt_tokens") is not None:
+                        round_in = int(usage["prompt_tokens"])
+                    if usage.get("completion_tokens") is not None:
+                        round_out = int(usage["completion_tokens"])
+                    if usage.get("cost") is not None:
+                        round_usd = float(usage["cost"])
+                    _emit_usage(round_total, round_in, round_out)
+
+            _commit_round_usage(round_total, round_in, round_out, round_usd)
+            round_text = _append_round_text(round_chunks)
+            finish_reason = round_finish
+            if not tc_by_index:
+                break
+
+            ordered_calls = []
+            for idx in sorted(tc_by_index):
+                entry = tc_by_index[idx]
+                ordered_calls.append({
+                    "id": entry["id"] or f"call_{round_idx}_{idx}",
+                    "name": entry["name"],
+                    "arguments": "".join(entry["arg_parts"]),
+                })
+            active_suffix.append({
+                "role": "assistant",
+                "content": round_text if round_text else None,
+                "tool_calls": [
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                    }
+                    for tc in ordered_calls
+                ],
+            })
+            for tc in ordered_calls:
+                _, output, _ = _execute_bash_call(tc["name"], tc["arguments"], None, work_dir, on_event)
+                active_suffix.append({"role": "tool", "tool_call_id": tc["id"], "content": output})
+            _maybe_reload_transcript()
+        else:
+            loop_warning = f"Reached maximum tool rounds ({MAX_TOOL_ROUNDS})."
 
     elif provider == "gemini_api":
         key = _resolve_key(env_path, "GEMINI_API_KEY")
         if not key:
             raise RuntimeError("GEMINI_API_KEY is not configured.")
-        sys_parts = [system_prompt.strip()] if system_prompt.strip() else []
-        contents: list[dict[str, Any]] = []
-        for msg in messages:
-            role = str(msg.get("role") or "user").strip().lower()
-            content = str(msg.get("content") or "").strip()
-            if not content:
-                continue
-            if role == "system":
-                if not system_prompt.strip():
-                    sys_parts.append(content)
-                continue
-            contents.append({"role": "model" if role == "assistant" else "user", "parts": [{"text": content}]})
-        payload = {"contents": contents}
-        if sys_parts:
-            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{slug}:streamGenerateContent?alt=sse&key={key}"
-        for obj in _iter_sse_json(url, headers={}, payload=payload, timeout_s=timeout_s):
-            fb = obj.get("promptFeedback") or {}
-            if fb.get("blockReason"):
-                finish_reason = str(fb["blockReason"])
-            cands = obj.get("candidates") or []
-            if cands and isinstance(cands[0], dict):
-                parts = ((cands[0].get("content") or {}).get("parts")) or []
-                for p in parts:
-                    if not isinstance(p, dict):
-                        continue
-                    if p.get("thought"):
-                        saw_reasoning = True
-                        _emit_event(on_event, {"type": "status", "text": "thinking"})
-                    elif p.get("text"):
-                        _push_delta(str(p["text"]))
-                fr = cands[0].get("finishReason")
-                if fr:
-                    finish_reason = str(fr)
-            um = obj.get("usageMetadata")
-            if isinstance(um, dict) and um.get("totalTokenCount") is not None:
-                _push_tokens(um["totalTokenCount"])
+        tools_payload = [
+            {
+                "functionDeclarations": [
+                    {
+                        "name": "bash",
+                        "description": BASH_TOOL_DESCRIPTION,
+                        "parameters": BASH_JSON_SCHEMA,
+                    }
+                ]
+            }
+        ]
+        for _round_idx in range(MAX_TOOL_ROUNDS):
+            round_chunks = []
+            round_total = None
+            round_in = None
+            round_out = None
+            round_finish = None
+            model_parts: list[dict[str, Any]] = []
+            function_calls: list[dict[str, Any]] = []
+
+            sys_parts, contents = _build_gemini_contents(base_messages, system_prompt)
+            payload = {"contents": contents + active_suffix, "tools": tools_payload}
+            if sys_parts:
+                payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
+            for obj in _iter_sse_json(url, headers={}, payload=payload, timeout_s=timeout_s):
+                fb = obj.get("promptFeedback") or {}
+                if fb.get("blockReason"):
+                    round_finish = str(fb["blockReason"])
+                cands = obj.get("candidates") or []
+                if cands and isinstance(cands[0], dict):
+                    parts = ((cands[0].get("content") or {}).get("parts")) or []
+                    for p in parts:
+                        if not isinstance(p, dict):
+                            continue
+                        if isinstance(p.get("functionCall"), dict):
+                            model_parts.append(dict(p))
+                            function_calls.append(p["functionCall"])
+                        elif p.get("thought"):
+                            saw_reasoning = True
+                            _emit_event(on_event, {"type": "status", "text": "thinking"})
+                        elif p.get("text"):
+                            text = str(p["text"])
+                            round_chunks.append(text)
+                            _emit_event(on_event, {"type": "delta", "text": text})
+                            model_parts.append(dict(p))
+                    fr = cands[0].get("finishReason")
+                    if fr:
+                        round_finish = str(fr)
+                um = obj.get("usageMetadata")
+                if isinstance(um, dict) and um:
+                    if um.get("totalTokenCount") is not None:
+                        round_total = int(um["totalTokenCount"])
+                    if um.get("promptTokenCount") is not None:
+                        round_in = int(um["promptTokenCount"])
+                    if um.get("candidatesTokenCount") is not None:
+                        round_out = int(um["candidatesTokenCount"])
+                    _emit_usage(round_total, round_in, round_out)
+
+            _commit_round_usage(round_total, round_in, round_out, None)
+            _append_round_text(round_chunks)
+            finish_reason = round_finish
+            if not function_calls:
+                break
+
+            response_parts: list[dict[str, Any]] = []
+            for fc in function_calls:
+                fc_name = str(fc.get("name") or "")
+                _, output, _ = _execute_bash_call(fc_name, None, fc.get("args"), work_dir, on_event)
+                resp_body: dict[str, Any] = {
+                    "name": fc_name or "bash",
+                    "response": {"output": output},
+                }
+                if fc.get("id"):
+                    resp_body["id"] = fc["id"]
+                response_parts.append({"functionResponse": resp_body})
+            active_suffix.append({"role": "model", "parts": model_parts})
+            active_suffix.append({"role": "user", "parts": response_parts})
+            _maybe_reload_transcript()
+        else:
+            loop_warning = f"Reached maximum tool rounds ({MAX_TOOL_ROUNDS})."
 
     elif provider == "anthropic_api":
         key = _resolve_key(env_path, "ANTHROPIC_API_KEY")
         if not key:
             raise RuntimeError("ANTHROPIC_API_KEY is not configured.")
-        sys_parts = [system_prompt.strip()] if system_prompt.strip() else []
-        api_msgs: list[dict[str, str]] = []
-        for msg in messages:
-            role = str(msg.get("role") or "user").strip().lower()
-            content = str(msg.get("content") or "").strip()
-            if not content:
-                continue
-            if role == "system":
-                if not system_prompt.strip():
-                    sys_parts.append(content)
-                continue
-            api_msgs.append({"role": "assistant" if role == "assistant" else "user", "content": content})
-        payload = {"model": slug, "max_tokens": 4096, "messages": api_msgs, "stream": True}
-        if sys_parts:
-            payload["system"] = "\n\n".join(sys_parts)
         headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
-        in_tok = 0
-        out_tok = 0
-        for obj in _iter_sse_json("https://api.anthropic.com/v1/messages", headers=headers, payload=payload, timeout_s=timeout_s):
-            etype = obj.get("type")
-            if etype == "content_block_delta":
-                delta_obj = obj.get("delta") or {}
-                dtype = delta_obj.get("type")
-                if dtype == "thinking_delta":
-                    saw_reasoning = True
-                    _emit_event(on_event, {"type": "status", "text": "thinking"})
-                elif dtype == "text_delta" and delta_obj.get("text"):
-                    _push_delta(str(delta_obj["text"]))
-            elif etype == "message_start":
-                u = ((obj.get("message") or {}).get("usage")) or {}
-                in_tok = int(u.get("input_tokens") or 0)
-            elif etype == "message_delta":
-                sr = (obj.get("delta") or {}).get("stop_reason")
-                if sr:
-                    finish_reason = str(sr)
-                u = obj.get("usage") or {}
-                out_tok = int(u.get("output_tokens") or out_tok)
-                if in_tok + out_tok > 0:
-                    _push_tokens(in_tok + out_tok)
-    else:
-        raise ValueError(f"Unsupported provider: {provider}")
+        tools_payload = [
+            {
+                "name": "bash",
+                "description": BASH_TOOL_DESCRIPTION,
+                "input_schema": BASH_JSON_SCHEMA,
+            }
+        ]
+        for round_idx in range(MAX_TOOL_ROUNDS):
+            round_chunks = []
+            round_in = None
+            round_out = None
+            round_finish = None
+            tool_blocks: dict[int, dict[str, Any]] = {}
+            tool_order: list[int] = []
+            last_tool_idx: int | None = None
 
-    reply = "".join(chunks).strip()
+            sys_parts, api_msgs = _build_anthropic_messages(base_messages, system_prompt)
+            payload = {
+                "model": slug,
+                "max_tokens": 4096,
+                "messages": api_msgs + active_suffix,
+                "tools": tools_payload,
+                "stream": True,
+            }
+            if sys_parts:
+                payload["system"] = "\n\n".join(sys_parts)
+            for obj in _iter_sse_json("https://api.anthropic.com/v1/messages", headers=headers, payload=payload, timeout_s=timeout_s):
+                etype = obj.get("type")
+                if etype == "content_block_start":
+                    cb = obj.get("content_block") or {}
+                    if isinstance(cb, dict) and cb.get("type") == "tool_use":
+                        raw_idx = obj.get("index")
+                        idx = len(tool_blocks) if raw_idx is None else int(raw_idx)
+                        tool_blocks[idx] = {
+                            "id": str(cb.get("id") or f"tu_{round_idx}_{idx}"),
+                            "name": str(cb.get("name") or ""),
+                            "preset_input": cb.get("input") if cb.get("input") else None,
+                            "json_parts": [],
+                        }
+                        if idx not in tool_order:
+                            tool_order.append(idx)
+                        last_tool_idx = idx
+                elif etype == "content_block_delta":
+                    delta_obj = obj.get("delta") or {}
+                    dtype = delta_obj.get("type")
+                    if dtype == "thinking_delta":
+                        saw_reasoning = True
+                        _emit_event(on_event, {"type": "status", "text": "thinking"})
+                    elif dtype == "text_delta" and delta_obj.get("text"):
+                        text = str(delta_obj["text"])
+                        round_chunks.append(text)
+                        _emit_event(on_event, {"type": "delta", "text": text})
+                    elif dtype == "input_json_delta":
+                        raw_idx = obj.get("index")
+                        idx = last_tool_idx if raw_idx is None else int(raw_idx)
+                        pj = delta_obj.get("partial_json")
+                        if idx is not None and idx in tool_blocks and pj is not None:
+                            tool_blocks[idx]["json_parts"].append(str(pj))
+                elif etype == "message_start":
+                    u = ((obj.get("message") or {}).get("usage")) or {}
+                    if u.get("input_tokens") is not None:
+                        round_in = int(u["input_tokens"])
+                elif etype == "message_delta":
+                    sr = (obj.get("delta") or {}).get("stop_reason")
+                    if sr:
+                        round_finish = str(sr)
+                    u = obj.get("usage") or {}
+                    if u.get("input_tokens") is not None:
+                        round_in = int(u["input_tokens"])
+                    if u.get("output_tokens") is not None:
+                        round_out = int(u["output_tokens"])
+                    if (round_in or 0) + (round_out or 0) > 0:
+                        _emit_usage(None, round_in, round_out)
+
+            _commit_round_usage(None, round_in, round_out, None)
+            round_text = _append_round_text(round_chunks)
+            finish_reason = round_finish
+            if not tool_order:
+                break
+
+            assistant_content: list[dict[str, Any]] = []
+            if round_text:
+                assistant_content.append({"type": "text", "text": round_text})
+            tool_result_blocks: list[dict[str, Any]] = []
+            for idx in tool_order:
+                tb = tool_blocks[idx]
+                raw_json = "".join(tb["json_parts"])
+                parsed_args, output, is_err = _execute_bash_call(
+                    tb["name"], raw_json, tb["preset_input"], work_dir, on_event
+                )
+                assistant_content.append({
+                    "type": "tool_use",
+                    "id": tb["id"],
+                    "name": tb["name"],
+                    "input": parsed_args,
+                })
+                result_block: dict[str, Any] = {
+                    "type": "tool_result",
+                    "tool_use_id": tb["id"],
+                    "content": output,
+                }
+                if is_err:
+                    result_block["is_error"] = True
+                tool_result_blocks.append(result_block)
+            active_suffix.append({"role": "assistant", "content": assistant_content})
+            active_suffix.append({"role": "user", "content": tool_result_blocks})
+            _maybe_reload_transcript()
+        else:
+            loop_warning = f"Reached maximum tool rounds ({MAX_TOOL_ROUNDS})."
+
+    reply = "".join(all_chunks).strip()
+    warning = loop_warning or _empty_reply_warning(reply, saw_reasoning=saw_reasoning)
     return {
         "reply": reply,
-        "tokens": tokens,
-        "usd": usd,
+        "tokens": agg_tokens,
+        "input_tokens": agg_in_tokens,
+        "output_tokens": agg_out_tokens,
+        "usd": agg_usd,
         "rate_limit_used_pct": None,
         "finish_reason": finish_reason,
-        "warning": _empty_reply_warning(reply, saw_reasoning=saw_reasoning),
+        "warning": warning,
+        "transcript_messages": reloaded_transcript,
     }
 
 
@@ -2257,6 +2631,7 @@ def stream_model_messages(
     on_event: Callable[[dict[str, Any]], None] | None = None,
     codex_session: CodexAppServerSession | None = None,
     timeout_s: float = 600.0,
+    transcript_path: Path | None = None,
 ) -> dict[str, Any]:
     """Stream multi-turn response events from any supported provider."""
     provider, slug = _resolve_provider_and_slug(model_spec, env_path)
@@ -2296,6 +2671,8 @@ def stream_model_messages(
             system_prompt=system_prompt,
             on_event=on_event,
             timeout_s=timeout_s,
+            cwd=work_dir,
+            transcript_path=transcript_path,
         )
 
     billing = "oauth" if provider in ("chatgpt_oauth", "google_oauth") else "api_key"
@@ -2308,8 +2685,11 @@ def stream_model_messages(
         "elapsed_ms": elapsed_ms,
         "billing": billing,
         "tokens": res.get("tokens"),
+        "input_tokens": res.get("input_tokens"),
+        "output_tokens": res.get("output_tokens"),
         "usd": 0.0 if billing == "oauth" else res.get("usd"),
         "rate_limit_used_pct": res.get("rate_limit_used_pct"),
         "finish_reason": res.get("finish_reason"),
         "warning": res.get("warning") or "",
+        "transcript_messages": res.get("transcript_messages"),
     }

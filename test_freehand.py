@@ -1,3 +1,4 @@
+import json
 import subprocess
 import tempfile
 import unittest
@@ -5,6 +6,20 @@ from pathlib import Path
 from unittest import mock
 
 import providers
+
+
+class _FakeSseResponse:
+    def __init__(self, lines: list[str]) -> None:
+        self._lines = [line.encode("utf-8") for line in lines]
+
+    def __iter__(self):
+        return iter(self._lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
 
 
 class BashToolExecutionTests(unittest.TestCase):
@@ -71,3 +86,285 @@ class BashToolExecutionTests(unittest.TestCase):
         self.assertEqual(cmd, ["powershell.exe", "-NoProfile", "-Command", "Write-Output ok"])
         self.assertIn("ok", out)
         self.assertIn("[exit_code: 0]", out)
+
+
+class TranscriptReloadTests(unittest.TestCase):
+    def test_load_valid_transcript_rejects_corrupt_or_empty_files(self) -> None:
+        self.assertIsNone(providers.load_valid_transcript(None))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "missing.json"
+            self.assertIsNone(providers.load_valid_transcript(missing))
+
+            bad = root / "bad.json"
+            for raw in (
+                "not-json",
+                "{}",
+                "[]",
+                json.dumps([{"role": "system", "content": "x"}]),
+                json.dumps([{"role": "user", "content": 123}]),
+                json.dumps([{"role": "user", "content": "   "}]),
+            ):
+                bad.write_text(raw, encoding="utf-8")
+                self.assertIsNone(providers.load_valid_transcript(bad), f"expected None for {raw!r}")
+
+            valid = root / "valid.json"
+            valid.write_text(
+                json.dumps([
+                    {"role": "USER", "content": "hi", "extra": "drop"},
+                    {"role": "assistant", "content": "yo"},
+                ]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                providers.load_valid_transcript(valid),
+                [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "yo"},
+                ],
+            )
+
+    def test_sse_loop_reloads_edited_transcript_mid_turn(self) -> None:
+        initial = [
+            {"role": "user", "content": "old-turn-1"},
+            {"role": "assistant", "content": "old-reply-1"},
+            {"role": "user", "content": "old-turn-2"},
+        ]
+        pruned = [{"role": "user", "content": "pruned summary"}]
+
+        def _make_urlopen(captured_payloads: list[dict]):
+            rounds = [
+                _FakeSseResponse([
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"bash","arguments":"{\\"command\\":\\"prune\\"}"}}]}}]}\n',
+                    'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}\n',
+                    "data: [DONE]\n",
+                ]),
+                _FakeSseResponse([
+                    'data: {"choices":[{"delta":{"content":"After prune"}}]}\n',
+                    'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}\n',
+                    "data: [DONE]\n",
+                ]),
+            ]
+
+            def _fake_urlopen(req, timeout=None):
+                captured_payloads.append(json.loads(req.data.decode("utf-8")))
+                return rounds.pop(0)
+
+            return _fake_urlopen
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("OPENROUTER_API_KEY=sk-test\n", encoding="utf-8")
+            tpath = root / "transcript.json"
+            tpath.write_text(json.dumps(initial), encoding="utf-8")
+
+            captured: list[dict] = []
+
+            def _rewrite_valid(cmd, cwd, timeout_seconds=120, on_event=None):
+                tpath.write_text(json.dumps(pruned), encoding="utf-8")
+                return "pruned\n[exit_code: 0]"
+
+            with mock.patch("providers.urllib.request.urlopen", side_effect=_make_urlopen(captured)), \
+                 mock.patch("providers._run_bash_tool", side_effect=_rewrite_valid):
+                res = providers.stream_model_messages(
+                    "openrouter:test/model",
+                    initial,
+                    env_path,
+                    cwd=root,
+                    transcript_path=tpath,
+                )
+
+            self.assertEqual(res["reply"], "After prune")
+            self.assertEqual(res["transcript_messages"], pruned)
+            self.assertEqual(res["input_tokens"], 30)
+            self.assertEqual(res["output_tokens"], 9)
+            r2_msgs = captured[1]["messages"]
+            self.assertEqual(r2_msgs[0], {"role": "user", "content": "pruned summary"})
+            self.assertEqual(r2_msgs[1]["role"], "assistant")
+            self.assertEqual(r2_msgs[2]["role"], "tool")
+            self.assertNotIn("old-turn-1", json.dumps(r2_msgs))
+
+            # Corrupting transcript.json mid-turn leaves history uncorrupted.
+            tpath.write_text(json.dumps(initial), encoding="utf-8")
+            captured_bad: list[dict] = []
+
+            def _rewrite_corrupt(cmd, cwd, timeout_seconds=120, on_event=None):
+                tpath.write_text("not-json", encoding="utf-8")
+                return "oops\n[exit_code: 0]"
+
+            with mock.patch("providers.urllib.request.urlopen", side_effect=_make_urlopen(captured_bad)), \
+                 mock.patch("providers._run_bash_tool", side_effect=_rewrite_corrupt):
+                res_bad = providers._stream_sse_api(
+                    "openrouter",
+                    "test/model",
+                    initial,
+                    env_path,
+                    cwd=root,
+                    transcript_path=tpath,
+                )
+
+            self.assertIsNone(res_bad["transcript_messages"])
+            self.assertEqual(captured_bad[1]["messages"][:3], initial)
+            self.assertEqual(captured_bad[1]["messages"][3]["role"], "assistant")
+            self.assertEqual(captured_bad[1]["messages"][4]["role"], "tool")
+
+
+class SseBashLoopTests(unittest.TestCase):
+    def test_openrouter_multi_round_bash_loop_and_malformed_args_recovery(self) -> None:
+        captured: list[dict] = []
+        rounds = [
+            _FakeSseResponse([
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash","arguments":"{b"}}]}}]}\n',
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ad"}}]}}]}\n',
+                'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"cost":0.001}}\n',
+                "data: [DONE]\n",
+            ]),
+            _FakeSseResponse([
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"bash","arguments":"{\\"command\\": \\"echo ok\\", "}}]}}]}\n',
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"timeout_seconds\\": 9}"}}]}}]}\n',
+                'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28,"cost":0.002}}\n',
+                "data: [DONE]\n",
+            ]),
+            _FakeSseResponse([
+                'data: {"choices":[{"delta":{"content":"Done"}}]}\n',
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":25,"total_tokens":125,"cost":0.003}}\n',
+                "data: [DONE]\n",
+            ]),
+        ]
+
+        def _fake_urlopen(req, timeout=None):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return rounds.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("OPENROUTER_API_KEY=sk-test\n", encoding="utf-8")
+            with mock.patch("providers.urllib.request.urlopen", side_effect=_fake_urlopen), \
+                 mock.patch("providers._run_bash_tool", return_value="ok\n[exit_code: 0]") as m_bash:
+                res = providers._stream_sse_api(
+                    "openrouter",
+                    "test/model",
+                    [{"role": "user", "content": "run echo"}],
+                    env_path,
+                    cwd=root,
+                )
+
+        self.assertEqual(res["reply"], "Done")
+        self.assertGreaterEqual(res["input_tokens"], 100)
+        self.assertGreaterEqual(res["output_tokens"], 25)
+        self.assertEqual(res["input_tokens"], 130)
+        self.assertEqual(res["output_tokens"], 38)
+        self.assertEqual(res["tokens"], 168)
+        self.assertAlmostEqual(res["usd"], 0.006)
+        self.assertEqual(res["finish_reason"], "stop")
+        m_bash.assert_called_once()
+        self.assertEqual(m_bash.call_args.args[0], "echo ok")
+        self.assertEqual(m_bash.call_args.args[1], root)
+        self.assertEqual(m_bash.call_args.kwargs["timeout_seconds"], 9)
+
+        tool_err_msgs = [m for m in captured[1]["messages"] if m.get("role") == "tool"]
+        self.assertEqual(len(tool_err_msgs), 1)
+        self.assertEqual(tool_err_msgs[0]["tool_call_id"], "call_1")
+        self.assertIn("invalid JSON", tool_err_msgs[0]["content"])
+
+        tool_ok_msgs = [m for m in captured[2]["messages"] if m.get("role") == "tool" and m.get("tool_call_id") == "call_2"]
+        self.assertEqual(len(tool_ok_msgs), 1)
+        self.assertIn("ok", tool_ok_msgs[0]["content"])
+
+    def test_anthropic_multi_round_bash_loop(self) -> None:
+        captured: list[dict] = []
+        rounds = [
+            _FakeSseResponse([
+                'data: {"type":"message_start","message":{"usage":{"input_tokens":40}}}\n',
+                'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"bash","input":{}}}\n',
+                'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"command\\":\\"pwd\\"}"}}\n',
+                'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}\n',
+            ]),
+            _FakeSseResponse([
+                'data: {"type":"message_start","message":{"usage":{"input_tokens":60}}}\n',
+                'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Finished"}}\n',
+                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}\n',
+            ]),
+        ]
+
+        def _fake_urlopen(req, timeout=None):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return rounds.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("ANTHROPIC_API_KEY=ant-test\n", encoding="utf-8")
+            with mock.patch("providers.urllib.request.urlopen", side_effect=_fake_urlopen), \
+                 mock.patch("providers._run_bash_tool", return_value="/work\n[exit_code: 0]") as m_bash:
+                res = providers._stream_sse_api(
+                    "anthropic_api",
+                    "claude-sonnet-4-5",
+                    [{"role": "user", "content": "where am i"}],
+                    env_path,
+                    cwd=root,
+                )
+
+        self.assertEqual(res["reply"], "Finished")
+        self.assertEqual(res["input_tokens"], 100)
+        self.assertEqual(res["output_tokens"], 17)
+        self.assertEqual(res["tokens"], 117)
+        m_bash.assert_called_once()
+        self.assertEqual(m_bash.call_args.args[0], "pwd")
+
+        r2_msgs = captured[1]["messages"]
+        self.assertEqual(r2_msgs[1]["role"], "assistant")
+        self.assertEqual(
+            r2_msgs[1]["content"],
+            [{"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"command": "pwd"}}],
+        )
+        self.assertEqual(r2_msgs[2]["role"], "user")
+        self.assertEqual(r2_msgs[2]["content"][0]["type"], "tool_result")
+        self.assertEqual(r2_msgs[2]["content"][0]["tool_use_id"], "tu_1")
+        self.assertIn("/work", r2_msgs[2]["content"][0]["content"])
+
+    def test_gemini_multi_round_bash_loop_preserves_thought_signature(self) -> None:
+        captured: list[dict] = []
+        rounds = [
+            _FakeSseResponse([
+                'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"bash","args":{"command":"ls"}},"thoughtSignature":"sig-abc"}]}}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":10,"totalTokenCount":40}}\n',
+            ]),
+            _FakeSseResponse([
+                'data: {"candidates":[{"content":{"parts":[{"text":"Gem done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":7,"totalTokenCount":57}}\n',
+            ]),
+        ]
+
+        def _fake_urlopen(req, timeout=None):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return rounds.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / ".env"
+            env_path.write_text("GEMINI_API_KEY=gem-test\n", encoding="utf-8")
+            with mock.patch("providers.urllib.request.urlopen", side_effect=_fake_urlopen), \
+                 mock.patch("providers._run_bash_tool", return_value="file.txt\n[exit_code: 0]") as m_bash:
+                res = providers._stream_sse_api(
+                    "gemini_api",
+                    "gemini-2.5-pro",
+                    [{"role": "user", "content": "list files"}],
+                    env_path,
+                    cwd=root,
+                )
+
+        self.assertEqual(res["reply"], "Gem done")
+        self.assertEqual(res["input_tokens"], 80)
+        self.assertEqual(res["output_tokens"], 17)
+        self.assertEqual(res["tokens"], 97)
+        m_bash.assert_called_once()
+        self.assertEqual(m_bash.call_args.args[0], "ls")
+
+        r2_contents = captured[1]["contents"]
+        self.assertEqual(r2_contents[1]["role"], "model")
+        self.assertEqual(r2_contents[1]["parts"][0]["thoughtSignature"], "sig-abc")
+        self.assertEqual(r2_contents[1]["parts"][0]["functionCall"], {"name": "bash", "args": {"command": "ls"}})
+        self.assertEqual(r2_contents[2]["role"], "user")
+        self.assertEqual(r2_contents[2]["parts"][0]["functionResponse"]["name"], "bash")
+        self.assertIn("file.txt", r2_contents[2]["parts"][0]["functionResponse"]["response"]["output"])
