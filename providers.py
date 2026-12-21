@@ -1416,6 +1416,37 @@ def _clean_shell_command(cmd: str) -> str:
     return text
 
 
+def _extract_error_message(err: Any) -> str:
+    """Extract a concise human-readable message from a provider error payload."""
+    if not err:
+        return ""
+    if isinstance(err, str):
+        return err.strip()
+    if isinstance(err, dict):
+        for key in ("message", "error", "detail", "reason", "status"):
+            val = err.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, dict):
+                nested = _extract_error_message(val)
+                if nested:
+                    return nested
+        return json.dumps(err, ensure_ascii=True)[:240]
+    return str(err).strip()
+
+
+def _empty_reply_warning(reply: str, *, saw_reasoning: bool = False, stderr_tail: str = "") -> str:
+    """Build diagnostic context when a provider returns no visible assistant text."""
+    if reply:
+        return ""
+    parts: list[str] = []
+    if saw_reasoning:
+        parts.append("Model spent tokens thinking/reasoning without emitting final text.")
+    if stderr_tail:
+        parts.append(f"stderr: {stderr_tail}")
+    return " ".join(parts)
+
+
 def _emit_event(on_event: Callable[[dict[str, Any]], None] | None, payload: dict[str, Any]) -> None:
     if on_event is not None:
         on_event(payload)
@@ -1662,6 +1693,8 @@ class CodexAppServerSession:
         chunks: list[str] = []
         total_tokens: int | None = None
         rate_limit_used_pct: int | None = None
+        finish_reason: str | None = None
+        saw_reasoning = False
         deadline = time.monotonic() + effective_timeout
         changes = {}
 
@@ -1691,6 +1724,7 @@ class CodexAppServerSession:
                     if itype == "fileChange":
                         changes[item.get("id")] = item.get("changes")
                     elif itype == "reasoning":
+                        saw_reasoning = True
                         _emit_event(on_event, {"type": "status", "text": "thinking"})
                     elif itype == "commandExecution":
                         cmd = _clean_shell_command(str(item.get("command") or ""))
@@ -1729,12 +1763,15 @@ class CodexAppServerSession:
                         _emit_event(on_event, {"type": "rate_limit", "used_percent": rate_limit_used_pct})
                 elif method == "turn/completed":
                     t = params.get("turn") or {}
-                    if str(t.get("status") or "").lower() == "failed":
+                    status = str(t.get("status") or "").strip()
+                    if status.lower() == "failed":
                         err = t.get("error") or {}
                         err_msg = err.get("message") if isinstance(err, dict) else str(err)
                         raise RuntimeError(err_msg or "Codex turn failed.")
-                    if str(t.get("status") or "").lower() in {"interrupted", "cancelled", "canceled"}:
+                    if status.lower() in {"interrupted", "cancelled", "canceled"}:
                         raise RuntimeError("Codex turn interrupted.")
+                    if status and status.lower() not in {"completed", "complete"}:
+                        finish_reason = status
                     break
         except KeyboardInterrupt:
             self.interrupt_turn()
@@ -1742,10 +1779,13 @@ class CodexAppServerSession:
         finally:
             self._active_turn_id = None
 
+        reply = "".join(chunks).strip()
         return {
-            "reply": "".join(chunks).strip(),
+            "reply": reply,
             "tokens": total_tokens,
             "rate_limit_used_pct": rate_limit_used_pct,
+            "finish_reason": finish_reason,
+            "warning": _empty_reply_warning(reply, saw_reasoning=saw_reasoning),
         }
 
     def close(self) -> None:
@@ -1796,6 +1836,7 @@ def _stream_google_oauth(
         creationflags=NO_WINDOW,
     )
     out_q: queue.Queue[str | None] = queue.Queue()
+    err_lines: list[str] = []
 
     def _pump() -> None:
         assert proc.stdout is not None
@@ -1805,9 +1846,24 @@ def _stream_google_oauth(
         finally:
             out_q.put(None)
 
+    def _pump_err() -> None:
+        if proc.stderr is None:
+            return
+        for raw_err in iter(proc.stderr.readline, ""):
+            cleaned = ANSI_RE.sub("", raw_err).strip()
+            if cleaned:
+                err_lines.append(cleaned)
+                if len(err_lines) > 20:
+                    del err_lines[0]
+
     threading.Thread(target=_pump, daemon=True).start()
+    err_thread = threading.Thread(target=_pump_err, daemon=True)
+    err_thread.start()
     chunks: list[str] = []
     failed = False
+    error_detail = ""
+    finish_reason: str | None = None
+    saw_reasoning = False
     tokens: int | None = None
     deadline = time.monotonic() + timeout_s
 
@@ -1835,10 +1891,18 @@ def _stream_google_oauth(
             evt = obj.get("event")
             if evt == "error" or obj.get("error"):
                 failed = True
+                error_detail = _extract_error_message(obj.get("error") or obj.get("message") or obj) or error_detail
             if evt == "step_update":
                 su = obj.get("step_update") or {}
                 if su.get("step_type") in ("thinking", "thought"):
+                    saw_reasoning = True
                     _emit_event(on_event, {"type": "status", "text": "thinking"})
+                if su.get("error"):
+                    failed = True
+                    error_detail = _extract_error_message(su["error"]) or error_detail
+                sr = su.get("stop_reason") or su.get("finish_reason")
+                if sr:
+                    finish_reason = str(sr)
                 td = str(su.get("text_delta") or "")
                 if td:
                     chunks.append(td)
@@ -1847,14 +1911,20 @@ def _stream_google_oauth(
                 res_obj = obj.get("result") or {}
                 if res_obj.get("error") or res_obj.get("is_error"):
                     failed = True
+                    error_detail = _extract_error_message(res_obj.get("error") or res_obj.get("message")) or error_detail
+                sr = res_obj.get("stop_reason") or res_obj.get("finish_reason")
+                if sr:
+                    finish_reason = str(sr)
                 usage = res_obj.get("usage") or {}
                 if isinstance(usage, dict) and usage.get("total_tokens") is not None:
                     tokens = int(usage["total_tokens"])
                     _emit_event(on_event, {"type": "usage", "total_tokens": tokens})
-                if not chunks and res_obj.get("response"):
-                    text = str(res_obj["response"])
-                    chunks.append(text)
-                    _emit_event(on_event, {"type": "delta", "text": text})
+                if not chunks:
+                    fallback_text = res_obj.get("response") or res_obj.get("text")
+                    if fallback_text:
+                        text = str(fallback_text)
+                        chunks.append(text)
+                        _emit_event(on_event, {"type": "delta", "text": text})
     except KeyboardInterrupt:
         try:
             proc.terminate()
@@ -1863,10 +1933,21 @@ def _stream_google_oauth(
         raise
 
     rc = proc.wait(timeout=10.0)
+    err_thread.join(timeout=1.0)
+    stderr_tail = " | ".join(err_lines[-3:])[:240]
     reply = "".join(chunks).strip()
     if rc != 0 or failed:
-        raise RuntimeError(f"agy exited with code {rc}" if rc else "agy reported a failed turn.")
-    return {"reply": reply, "tokens": tokens, "rate_limit_used_pct": None}
+        details = [d for d in (error_detail, stderr_tail) if d]
+        detail_msg = f": {' — '.join(details)}" if details else ""
+        base = f"agy exited with code {rc}" if rc else "agy reported a failed turn"
+        raise RuntimeError(f"{base}{detail_msg}")
+    return {
+        "reply": reply,
+        "tokens": tokens,
+        "rate_limit_used_pct": None,
+        "finish_reason": finish_reason,
+        "warning": _empty_reply_warning(reply, saw_reasoning=saw_reasoning, stderr_tail=stderr_tail),
+    }
 
 
 def _iter_sse_json(
@@ -1899,7 +1980,8 @@ def _iter_sse_json(
                         continue
                     if isinstance(obj, dict):
                         if obj.get("error") or obj.get("type") == "error":
-                            raise RuntimeError("The provider reported a streaming error.")
+                            detail = _extract_error_message(obj.get("error") or obj)
+                            raise RuntimeError(detail or "The provider reported a streaming error.")
                         yield obj
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"HTTP {exc.code} from {urllib.parse.urlsplit(url).hostname}") from exc
@@ -1918,6 +2000,8 @@ def _stream_sse_api(
     chunks: list[str] = []
     tokens: int | None = None
     usd: float | None = None
+    finish_reason: str | None = None
+    saw_reasoning = False
 
     def _push_delta(text: str) -> None:
         if text:
@@ -1948,9 +2032,16 @@ def _stream_sse_api(
         for obj in _iter_sse_json(url, headers=headers, payload=payload, timeout_s=timeout_s):
             choices = obj.get("choices") or []
             if choices and isinstance(choices[0], dict):
-                delta = (choices[0].get("delta") or {}).get("content")
+                delta_obj = choices[0].get("delta") or {}
+                if delta_obj.get("reasoning") or delta_obj.get("reasoning_content"):
+                    saw_reasoning = True
+                    _emit_event(on_event, {"type": "status", "text": "thinking"})
+                delta = delta_obj.get("content")
                 if delta:
                     _push_delta(str(delta))
+                fr = choices[0].get("finish_reason")
+                if fr:
+                    finish_reason = str(fr)
             usage = obj.get("usage")
             if isinstance(usage, dict) and usage:
                 _push_tokens(usage.get("total_tokens"))
@@ -1978,12 +2069,23 @@ def _stream_sse_api(
             payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{slug}:streamGenerateContent?alt=sse&key={key}"
         for obj in _iter_sse_json(url, headers={}, payload=payload, timeout_s=timeout_s):
+            fb = obj.get("promptFeedback") or {}
+            if fb.get("blockReason"):
+                finish_reason = str(fb["blockReason"])
             cands = obj.get("candidates") or []
             if cands and isinstance(cands[0], dict):
                 parts = ((cands[0].get("content") or {}).get("parts")) or []
                 for p in parts:
-                    if isinstance(p, dict) and p.get("text"):
+                    if not isinstance(p, dict):
+                        continue
+                    if p.get("thought"):
+                        saw_reasoning = True
+                        _emit_event(on_event, {"type": "status", "text": "thinking"})
+                    elif p.get("text"):
                         _push_delta(str(p["text"]))
+                fr = cands[0].get("finishReason")
+                if fr:
+                    finish_reason = str(fr)
             um = obj.get("usageMetadata")
             if isinstance(um, dict) and um.get("totalTokenCount") is not None:
                 _push_tokens(um["totalTokenCount"])
@@ -2014,12 +2116,19 @@ def _stream_sse_api(
             etype = obj.get("type")
             if etype == "content_block_delta":
                 delta_obj = obj.get("delta") or {}
-                if delta_obj.get("type") == "text_delta" and delta_obj.get("text"):
+                dtype = delta_obj.get("type")
+                if dtype == "thinking_delta":
+                    saw_reasoning = True
+                    _emit_event(on_event, {"type": "status", "text": "thinking"})
+                elif dtype == "text_delta" and delta_obj.get("text"):
                     _push_delta(str(delta_obj["text"]))
             elif etype == "message_start":
                 u = ((obj.get("message") or {}).get("usage")) or {}
                 in_tok = int(u.get("input_tokens") or 0)
             elif etype == "message_delta":
+                sr = (obj.get("delta") or {}).get("stop_reason")
+                if sr:
+                    finish_reason = str(sr)
                 u = obj.get("usage") or {}
                 out_tok = int(u.get("output_tokens") or out_tok)
                 if in_tok + out_tok > 0:
@@ -2027,7 +2136,15 @@ def _stream_sse_api(
     else:
         raise ValueError(f"Unsupported provider: {provider}")
 
-    return {"reply": "".join(chunks).strip(), "tokens": tokens, "usd": usd, "rate_limit_used_pct": None}
+    reply = "".join(chunks).strip()
+    return {
+        "reply": reply,
+        "tokens": tokens,
+        "usd": usd,
+        "rate_limit_used_pct": None,
+        "finish_reason": finish_reason,
+        "warning": _empty_reply_warning(reply, saw_reasoning=saw_reasoning),
+    }
 
 
 def stream_model_messages(
@@ -2093,4 +2210,6 @@ def stream_model_messages(
         "tokens": res.get("tokens"),
         "usd": 0.0 if billing == "oauth" else res.get("usd"),
         "rate_limit_used_pct": res.get("rate_limit_used_pct"),
+        "finish_reason": res.get("finish_reason"),
+        "warning": res.get("warning") or "",
     }

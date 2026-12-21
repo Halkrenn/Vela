@@ -589,6 +589,19 @@ class VelaSession(Commands):
                 meter_parts.append(f"session: {self.session_tokens:,} tok")
             if self.last_rate_limit_used_pct is not None:
                 meter_parts.append(f"{max(0, 100 - self.last_rate_limit_used_pct)}% quota left")
+
+            finish_reason = str(res.get("finish_reason") or "").strip()
+            warning = str(res.get("warning") or "").strip()
+            normal_reasons = {"", "stop", "end_turn", "completed", "complete"}
+            abnormal_finish = bool(finish_reason) and finish_reason.lower() not in normal_reasons
+            if not reply:
+                details = [p for p in (f"reason: {finish_reason}" if finish_reason else "", warning) if p]
+                suffix = f" ({'; '.join(details)})" if details else " — try /retry or check permissions with /mode."
+                self.out_fn(f"[warning] Model returned no response text{suffix}")
+            elif abnormal_finish or warning:
+                details = [p for p in (f"reason: {finish_reason}" if abnormal_finish else "", warning) if p]
+                self.out_fn(f"[warning] Response stopped early ({'; '.join(details)}).")
+
             self.out_fn("[" + " • ".join(meter_parts) + "]\n")
             return reply
         except KeyboardInterrupt:
