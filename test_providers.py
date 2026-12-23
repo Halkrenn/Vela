@@ -415,7 +415,7 @@ class TestStreaming(unittest.TestCase):
         self.assertEqual(tools, ["dir"])
         self.assertTrue(fake_proc.terminated)
 
-    def test_freehand_reuses_codex_thread_with_stable_base_instructions(self):
+    def test_harness_reuses_codex_thread_with_stable_base_instructions(self):
         import vela
         starts, turns = [], []
         replies = iter(["First answer", "Second answer", "Fresh reply"])
@@ -445,7 +445,7 @@ class TestStreaming(unittest.TestCase):
                 input_fn=mock.Mock(side_effect=["first question", "follow up", "/new", "hello", "/exit"]),
                 out_fn=mock.Mock(), delta_fn=mock.Mock(), stream_tty=False)
             session.run()
-        expected_prompt = vela.build_freehand_prompt(session.cwd, session.transcript_path)
+        expected_prompt = vela.build_runtime_prompt(session.cwd, session.transcript_path)
         self.assertEqual([turn["threadId"] for turn in turns], ["1", "1", "2"])
         self.assertNotIn("First answer", turns[1]["input"][0]["text"])
         self.assertIn("100 tok (80 in / 20 out)", turns[1]["input"][0]["text"])

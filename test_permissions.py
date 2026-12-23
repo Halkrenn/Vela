@@ -50,10 +50,11 @@ class PermissionTests(unittest.TestCase):
                     providers.subprocess, "Popen", side_effect=OSError("test launch")
                 ) as launch,
             ):
-                with self.assertRaises(OSError):
+                with self.assertRaises(providers.TurnExecutionError) as ctx:
                     providers._stream_google_oauth(
                         "demo", "prompt", Path.cwd(), agents_dir=agents_dir
                     )
+                self.assertIsInstance(ctx.exception.__cause__, OSError)
                 args = launch.call_args.args[0]
                 self.assertIn("--dangerously-skip-permissions", args)
                 self.assertIn("--agent", args)

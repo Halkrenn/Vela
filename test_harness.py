@@ -1,3 +1,4 @@
+import io
 import json
 import subprocess
 import tempfile
@@ -35,23 +36,27 @@ class BashToolExecutionTests(unittest.TestCase):
         events = []
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "hello.txt").write_text("vela-freehand", encoding="utf-8")
+            (root / "hello.txt").write_text("vela-shell", encoding="utf-8")
             out = providers._run_bash_tool("cat hello.txt", root, timeout_seconds=10, on_event=events.append)
-        self.assertIn("vela-freehand", out)
+        self.assertIn("vela-shell", out)
         self.assertIn("[exit_code: 0]", out)
-        self.assertEqual(events, [{"type": "tool_start", "command": "cat hello.txt"}])
+        self.assertEqual(events[0], {"type": "tool_start", "command": "cat hello.txt"})
+        self.assertEqual(events[-1]["type"], "tool_end")
+        self.assertEqual(events[-1]["exit_code"], 0)
+        self.assertFalse(events[-1]["timed_out"])
 
     def test_run_bash_tool_handles_timeout_without_raising(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch("providers.subprocess.Popen") as m_popen:
             proc = m_popen.return_value
-            proc.communicate.side_effect = [subprocess.TimeoutExpired(cmd="sleep", timeout=2), ("", "")]
+            proc.stdout = io.StringIO("")
+            proc.wait.side_effect = [subprocess.TimeoutExpired(cmd="sleep", timeout=2), 0]
             out = providers._run_bash_tool("sleep 10", Path(tmp), timeout_seconds=2)
             proc.kill.assert_called_once()
         self.assertIn("[timed out after 2s]", out)
 
     def test_run_bash_tool_process_tree_cleanup_on_timeout_and_interrupt(self) -> None:
-        # Windows: int pid triggers taskkill /T /F /PID and stdout.close on communicate timeout.
+        # Windows: int pid triggers taskkill /T /F /PID on timeout.
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch("providers._is_windows", return_value=True), \
              mock.patch("providers.find_bash_bin", return_value=None), \
@@ -59,15 +64,14 @@ class BashToolExecutionTests(unittest.TestCase):
              mock.patch("providers.subprocess.Popen") as m_popen:
             proc = m_popen.return_value
             proc.pid = 4242
-            proc.stdout = mock.Mock()
-            proc.communicate.side_effect = [
+            proc.stdout = io.StringIO("")
+            proc.wait.side_effect = [
                 subprocess.TimeoutExpired(cmd="hang", timeout=2),
                 subprocess.TimeoutExpired(cmd="hang", timeout=5),
             ]
             out = providers._run_bash_tool("hang", Path(tmp), timeout_seconds=2)
             m_run.assert_called_once()
             self.assertEqual(m_run.call_args.args[0], ["taskkill", "/T", "/F", "/PID", "4242"])
-            proc.stdout.close.assert_called_once()
             self.assertIn("[timed out after 2s]", out)
 
         # POSIX: start_new_session=True and os.killpg on KeyboardInterrupt, then re-raises.
@@ -78,8 +82,8 @@ class BashToolExecutionTests(unittest.TestCase):
              mock.patch("providers.subprocess.Popen") as m_popen:
             proc = m_popen.return_value
             proc.pid = 5151
-            proc.stdout = mock.Mock()
-            proc.communicate.side_effect = [KeyboardInterrupt(), ("", "")]
+            proc.stdout = io.StringIO("")
+            proc.wait.side_effect = [KeyboardInterrupt(), 0]
             with self.assertRaises(KeyboardInterrupt):
                 providers._run_bash_tool("sleep 99", Path(tmp), timeout_seconds=10)
             self.assertTrue(m_popen.call_args.kwargs.get("start_new_session"))
@@ -91,7 +95,8 @@ class BashToolExecutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch("providers.subprocess.Popen") as m_popen:
             proc = m_popen.return_value
-            proc.communicate.return_value = (big, "")
+            proc.stdout = io.StringIO(big)
+            proc.wait.return_value = 0
             proc.returncode = 0
             out = providers._run_bash_tool("big", Path(tmp))
         self.assertIn("HEAD_MARKER_", out)
@@ -115,7 +120,8 @@ class BashToolExecutionTests(unittest.TestCase):
              mock.patch("providers._is_windows", return_value=True), \
              mock.patch("providers.subprocess.Popen") as m_popen:
             proc = m_popen.return_value
-            proc.communicate.return_value = ("ok", "")
+            proc.stdout = io.StringIO("ok\n")
+            proc.wait.return_value = 0
             proc.returncode = 0
             out = providers._run_bash_tool("Write-Output ok", Path(tmp))
         cmd = m_popen.call_args.args[0]
@@ -221,7 +227,7 @@ class TranscriptReloadTests(unittest.TestCase):
             tpath = root / "transcript.json"
             tpath.write_text(json.dumps(initial), encoding="utf-8")
 
-            def _rewrite_valid(cmd, cwd, timeout_seconds=120, on_event=None):
+            def _rewrite_valid(cmd, cwd, timeout_seconds=120, on_event=None, **kwargs):
                 tpath.write_text(json.dumps(pruned), encoding="utf-8")
                 return "ok\n[exit_code: 0]"
 
@@ -229,18 +235,21 @@ class TranscriptReloadTests(unittest.TestCase):
                  mock.patch("providers._run_bash_tool", side_effect=_rewrite_valid), \
                  mock.patch.object(providers, "load_valid_transcript", side_effect=AssertionError("should not re-read")):
                 res = providers._stream_sse_api("openrouter", "test/model", initial, env_path, cwd=root, transcript_path=tpath)
-            self.assertEqual(res["transcript_messages"], pruned)
+            self.assertEqual(res["transcript_messages"][:1], pruned)
+            self.assertEqual(res["transcript_messages"][1]["role"], "assistant")
+            self.assertEqual(res["transcript_messages"][2]["role"], "tool")
 
             tpath.write_text(json.dumps(initial), encoding="utf-8")
 
-            def _rewrite_utf16(cmd, cwd, timeout_seconds=120, on_event=None):
+            def _rewrite_utf16(cmd, cwd, timeout_seconds=120, on_event=None, **kwargs):
                 tpath.write_bytes(b"\xff\xfe" + json.dumps(pruned).encode("utf-16-le"))
                 return "ok\n[exit_code: 0]"
 
             with mock.patch("providers.urllib.request.urlopen", side_effect=_make_urlopen()), \
                  mock.patch("providers._run_bash_tool", side_effect=_rewrite_utf16):
                 res_bad = providers._stream_sse_api("openrouter", "test/model", initial, env_path, cwd=root, transcript_path=tpath)
-            self.assertIsNone(res_bad["transcript_messages"])
+            self.assertEqual(res_bad["transcript_messages"][:1], initial)
+            self.assertNotIn("pruned", json.dumps(res_bad["transcript_messages"]))
 
     def test_anthropic_and_gemini_coalesce_and_prepend_non_alternating_history(self) -> None:
         edited = [
@@ -302,7 +311,7 @@ class TranscriptReloadTests(unittest.TestCase):
             tpath = root / "transcript.json"
             trailing_asst = [{"role": "assistant", "content": "condensed"}]
 
-            def _write_trailing_asst(cmd, cwd, timeout_seconds=120, on_event=None):
+            def _write_trailing_asst(cmd, cwd, timeout_seconds=120, on_event=None, **kwargs):
                 tpath.write_text(json.dumps(trailing_asst), encoding="utf-8")
                 return "ok\n[exit_code: 0]"
 
@@ -357,7 +366,7 @@ class TranscriptReloadTests(unittest.TestCase):
 
             captured: list[dict] = []
 
-            def _rewrite_valid(cmd, cwd, timeout_seconds=120, on_event=None):
+            def _rewrite_valid(cmd, cwd, timeout_seconds=120, on_event=None, **kwargs):
                 tpath.write_text(json.dumps(pruned), encoding="utf-8")
                 return "pruned\n[exit_code: 0]"
 
@@ -372,7 +381,9 @@ class TranscriptReloadTests(unittest.TestCase):
                 )
 
             self.assertEqual(res["reply"], "After prune")
-            self.assertEqual(res["transcript_messages"], pruned)
+            self.assertEqual(res["transcript_messages"][:1], pruned)
+            self.assertEqual(res["transcript_messages"][1]["role"], "assistant")
+            self.assertEqual(res["transcript_messages"][2]["role"], "tool")
             self.assertEqual(res["input_tokens"], 30)
             self.assertEqual(res["output_tokens"], 9)
             r2_msgs = captured[1]["messages"]
@@ -385,7 +396,7 @@ class TranscriptReloadTests(unittest.TestCase):
             tpath.write_text(json.dumps(initial), encoding="utf-8")
             captured_bad: list[dict] = []
 
-            def _rewrite_corrupt(cmd, cwd, timeout_seconds=120, on_event=None):
+            def _rewrite_corrupt(cmd, cwd, timeout_seconds=120, on_event=None, **kwargs):
                 tpath.write_text("not-json", encoding="utf-8")
                 return "oops\n[exit_code: 0]"
 
@@ -400,7 +411,7 @@ class TranscriptReloadTests(unittest.TestCase):
                     transcript_path=tpath,
                 )
 
-            self.assertIsNone(res_bad["transcript_messages"])
+            self.assertEqual(res_bad["transcript_messages"][:3], initial)
             self.assertEqual(captured_bad[1]["messages"][:3], initial)
             self.assertEqual(captured_bad[1]["messages"][3]["role"], "assistant")
             self.assertEqual(captured_bad[1]["messages"][4]["role"], "tool")
@@ -578,23 +589,23 @@ class OAuthYoloTests(unittest.TestCase):
         proc.wait.return_value = returncode
         return proc
 
-    def test_ensure_agy_freehand_agent_writes_minimal_profile_and_handles_oserror(self) -> None:
+    def test_ensure_agy_shell_agent_writes_minimal_profile_and_handles_oserror(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             agents_dir = root / "agents"
-            name = providers._ensure_agy_freehand_agent(agents_dir=agents_dir)
-            self.assertEqual(name, "vela-freehand")
-            agent_file = agents_dir / "vela-freehand.md"
+            name = providers._ensure_agy_shell_agent(agents_dir=agents_dir)
+            self.assertEqual(name, "vela-shell")
+            agent_file = agents_dir / "vela-shell.md"
             self.assertTrue(agent_file.is_file())
             content = agent_file.read_text(encoding="utf-8")
-            self.assertIn("name: vela-freehand", content)
+            self.assertIn("name: vela-shell", content)
             self.assertIn("tools:\n  - run_command", content)
             self.assertNotIn("transcript-", content)
 
             # Re-running keeps static profile unchanged and writes atomically (no leftover .tmp files).
             self.assertEqual(
-                providers._ensure_agy_freehand_agent(agents_dir=agents_dir),
-                "vela-freehand",
+                providers._ensure_agy_shell_agent(agents_dir=agents_dir),
+                "vela-shell",
             )
             self.assertEqual(agent_file.read_text(encoding="utf-8"), content)
             self.assertEqual(list(agents_dir.glob("*.tmp")), [])
@@ -602,15 +613,15 @@ class OAuthYoloTests(unittest.TestCase):
             # Corrupt UTF-16LE existing profile is overwritten cleanly without raising.
             agent_file.write_bytes(b"\xff\xfe" + "broken".encode("utf-16-le"))
             self.assertEqual(
-                providers._ensure_agy_freehand_agent(agents_dir=agents_dir),
-                "vela-freehand",
+                providers._ensure_agy_shell_agent(agents_dir=agents_dir),
+                "vela-shell",
             )
             self.assertEqual(agent_file.read_text(encoding="utf-8"), content)
 
             # Passing a regular file path triggers OSError on mkdir and returns None.
             blocker = root / "not-a-dir"
             blocker.write_text("x", encoding="utf-8")
-            self.assertIsNone(providers._ensure_agy_freehand_agent(agents_dir=blocker))
+            self.assertIsNone(providers._ensure_agy_shell_agent(agents_dir=blocker))
 
     def test_stream_google_oauth_uses_yolo_agent_and_extracts_usage_and_stderr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -640,14 +651,14 @@ class OAuthYoloTests(unittest.TestCase):
             self.assertIn("--disable-slash-commands", cmd)
             self.assertIn("--dangerously-skip-permissions", cmd)
             self.assertIn("--agent", cmd)
-            self.assertEqual(cmd[cmd.index("--agent") + 1], "vela-freehand")
+            self.assertEqual(cmd[cmd.index("--agent") + 1], "vela-shell")
             self.assertNotIn("--sandbox", cmd)
             self.assertNotIn("--mode", cmd)
             self.assertNotIn("plan", cmd)
             prompt_arg = cmd[cmd.index("-p") + 1]
             self.assertIn("DYNAMIC_SESSION_PROMPT", prompt_arg)
             self.assertIn("user msg", prompt_arg)
-            agent_body = (agents_dir / "vela-freehand.md").read_text(encoding="utf-8")
+            agent_body = (agents_dir / "vela-shell.md").read_text(encoding="utf-8")
             self.assertNotIn("DYNAMIC_SESSION_PROMPT", agent_body)
             self.assertEqual(res["reply"], "Hello")
             self.assertEqual(res["input_tokens"], 120)
@@ -675,7 +686,7 @@ class OAuthYoloTests(unittest.TestCase):
                 [json.dumps({"event": "step_update", "step_update": {"text_delta": "ok"}}) + "\n"]
             )
             with mock.patch.object(providers, "find_agy_bin", return_value="agy"), \
-                 mock.patch.object(providers, "_ensure_agy_freehand_agent", return_value=None), \
+                 mock.patch.object(providers, "_ensure_agy_shell_agent", return_value=None), \
                  mock.patch.object(providers.subprocess, "Popen", return_value=proc) as m_popen:
                 res = providers._stream_google_oauth(
                     "gemini-test",
@@ -701,7 +712,7 @@ class OAuthYoloTests(unittest.TestCase):
                 [json.dumps({"event": "step_update", "step_update": {"text_delta": "ok"}}) + "\n"]
             )
             with mock.patch.object(providers, "find_agy_bin", return_value="agy"), \
-                 mock.patch.object(providers, "_ensure_agy_freehand_agent", return_value="vela-freehand") as m_agent, \
+                 mock.patch.object(providers, "_ensure_agy_shell_agent", return_value="vela-shell") as m_agent, \
                  mock.patch.object(providers.subprocess, "Popen", return_value=proc1) as m_popen:
                 providers._stream_google_oauth("gemini-test", "user msg", root, system_prompt="SYS")
             m_agent.assert_not_called()
@@ -715,7 +726,7 @@ class OAuthYoloTests(unittest.TestCase):
                 [json.dumps({"event": "step_update", "step_update": {"text_delta": "ok"}}) + "\n"]
             )
             with mock.patch.object(providers, "find_agy_bin", return_value=str(fake_bin)), \
-                 mock.patch.object(providers, "_ensure_agy_freehand_agent", return_value="vela-freehand") as m_agent, \
+                 mock.patch.object(providers, "_ensure_agy_shell_agent", return_value="vela-shell") as m_agent, \
                  mock.patch.object(providers.subprocess, "Popen", return_value=proc2) as m_popen:
                 providers._stream_google_oauth("gemini-test", "user msg", root, system_prompt="SYS")
             m_agent.assert_called_once_with(agents_dir=None)
@@ -774,7 +785,7 @@ class OAuthYoloTests(unittest.TestCase):
             session = providers.CodexAppServerSession(cwd=root)
             with mock.patch.object(providers, "find_codex_bin", return_value="fake-codex"), \
                  mock.patch.object(providers.subprocess, "Popen", return_value=_FakePipePopen(rpc)):
-                res = session.run_turn("gpt-test", "hi", base_instructions="Be freehand")
+                res = session.run_turn("gpt-test", "hi", base_instructions="Be minimal")
                 session.set_context(sandbox="read-only")
                 self.assertEqual(session.thread_id, "thr_yolo")
                 session.close()
@@ -782,7 +793,7 @@ class OAuthYoloTests(unittest.TestCase):
         self.assertEqual(len(starts), 1)
         self.assertEqual(starts[0]["sandbox"], "danger-full-access")
         self.assertEqual(starts[0]["approvalPolicy"], "never")
-        self.assertEqual(starts[0]["baseInstructions"], "Be freehand")
+        self.assertEqual(starts[0]["baseInstructions"], "Be minimal")
         self.assertEqual(starts[0]["config"], {"mcp_servers": {}})
         self.assertNotIn("developerInstructions", starts[0])
         self.assertNotIn("approvalsReviewer", starts[0])
@@ -808,7 +819,7 @@ class OAuthYoloTests(unittest.TestCase):
         self.assertNotIn("plan", agy_cmd)
 
 
-class FreehandSessionTests(unittest.TestCase):
+class HarnessSessionTests(unittest.TestCase):
     def _make_session(self, root: Path, model: str = "openai_api:gpt-test", out_lines: list[str] | None = None):
         import vela
 
@@ -828,27 +839,35 @@ class FreehandSessionTests(unittest.TestCase):
         self.addCleanup(sess.close)
         return sess, lines
 
-    def test_build_freehand_prompt_content_and_length(self) -> None:
+    def test_build_runtime_prompt_content_and_length(self) -> None:
         import platform
         import sys
         import vela
 
         cwd = Path("/tmp/demo-workspace")
         tpath = Path("/tmp/vela-data/runtime/transcript-1-2.json")
-        prompt = vela.build_freehand_prompt(cwd, tpath)
+        prompt = vela.build_runtime_prompt(cwd, tpath)
         words = prompt.split()
         self.assertGreaterEqual(len(words), 80)
         self.assertLessEqual(len(words), 220)
-        self.assertIn(str(cwd), prompt)
-        self.assertIn(str(tpath), prompt)
-        self.assertIn(f"OS: {platform.system()} ({sys.platform})", prompt)
+        # System prompt stays static for prefix caching; dynamic session info lives in format_session_header.
+        self.assertIn("VELA_CWD", prompt)
+        self.assertIn("VELA_TRANSCRIPT", prompt)
+        self.assertNotIn(str(cwd), prompt)
+        self.assertNotIn(str(tpath), prompt)
         self.assertIn("bash", prompt)
         self.assertIn("timeout_seconds", prompt)
         self.assertIn("Nothing else is decided for you", prompt)
         for marker in ("VELA_DONE", "VELA_CONTINUE", "VELA_BLOCKED"):
             self.assertNotIn(marker, prompt)
+        header = vela.format_session_header(cwd, tpath)
+        self.assertIn(str(cwd), header)
+        self.assertIn(str(tpath), header)
+        self.assertIn(f"os={platform.system()} ({sys.platform})", header)
 
     def test_session_transcript_utf16le_and_atomic_sync(self) -> None:
+        import vela
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sess, _ = self._make_session(root)
@@ -859,10 +878,11 @@ class FreehandSessionTests(unittest.TestCase):
 
             with mock.patch.object(providers, "stream_model_messages", side_effect=_write_utf16):
                 sess.handle_line("hello")
-            self.assertEqual(
-                sess.messages,
-                [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "ok"}],
-            )
+            self.assertEqual(len(sess.messages), 2)
+            self.assertEqual(sess.messages[0]["role"], "user")
+            self.assertTrue(sess.messages[0]["content"].startswith("[session: "))
+            self.assertEqual(vela.strip_turn_prefixes(sess.messages[0]["content"]), "hello")
+            self.assertEqual(sess.messages[1], {"role": "assistant", "content": "ok"})
             self.assertEqual(json.loads(sess.transcript_path.read_text(encoding="utf-8")), sess.messages)
             self.assertEqual(list(sess.transcript_path.parent.glob("*.tmp")), [])
 
@@ -923,9 +943,15 @@ class FreehandSessionTests(unittest.TestCase):
                 sess.transcript_path.write_text("{broken", encoding="utf-8")
                 return {"reply": "safe"}
 
+            import vela
+
             with mock.patch.object(providers, "stream_model_messages", side_effect=_fake_corrupt):
                 sess.handle_line("third prompt")
-            self.assertEqual(sess.messages, [*before_corrupt, {"role": "user", "content": "third prompt"}, {"role": "assistant", "content": "safe"}])
+            self.assertEqual(sess.messages[:2], before_corrupt)
+            self.assertEqual(sess.messages[2]["role"], "user")
+            self.assertTrue(sess.messages[2]["content"].startswith("[runtime: "))
+            self.assertEqual(vela.strip_turn_prefixes(sess.messages[2]["content"]), "third prompt")
+            self.assertEqual(sess.messages[3], {"role": "assistant", "content": "safe"})
             sess.codex_session.reset_thread.assert_not_called()
             self.assertEqual(json.loads(sess.transcript_path.read_text(encoding="utf-8")), sess.messages)
 
@@ -967,7 +993,7 @@ class FreehandSessionTests(unittest.TestCase):
         self.assertIn("1,234", meter_text)
         self.assertIn("turn=2", meter_text)
 
-        # API model: meter appended to system_prompt on turn 2.
+        # API model: system_prompt stays static; meter persisted on turn-2 user input.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             api_sess, out = self._make_session(root, model="openrouter:demo/model")
@@ -984,13 +1010,18 @@ class FreehandSessionTests(unittest.TestCase):
                 api_sess.handle_line("two")
 
             self.assertIn("13,974 tok (13,950 in / 24 out)", "\n".join(out))
-            self.assertNotIn("[runtime:", m_stream.call_args_list[0].kwargs["system_prompt"])
-            self.assertIn("13,974 tok (13,950 in / 24 out)", m_stream.call_args_list[1].kwargs["system_prompt"])
-            self.assertEqual(m_stream.call_args_list[1].args[1][-1]["content"], "two")
+            self.assertEqual(
+                m_stream.call_args_list[0].kwargs["system_prompt"],
+                m_stream.call_args_list[1].kwargs["system_prompt"],
+            )
+            self.assertNotIn("[runtime:", m_stream.call_args_list[1].kwargs["system_prompt"])
+            turn2_api_user = m_stream.call_args_list[1].args[1][-1]["content"]
+            self.assertIn("13,974 tok (13,950 in / 24 out)", turn2_api_user)
+            self.assertEqual(vela.strip_turn_prefixes(turn2_api_user), "two")
             self.assertAlmostEqual(api_sess.session_usd, 0.0125)
             self.assertEqual(api_sess.turn_count, 2)
 
-        # Codex model: baseInstructions stays stable; meter prepended to turn-2 user input.
+        # Codex model: baseInstructions stays stable; meter persisted on turn-2 user input.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cx_sess, _ = self._make_session(root, model="chatgpt_oauth:gpt-test")
@@ -1012,8 +1043,7 @@ class FreehandSessionTests(unittest.TestCase):
             turn2_user = m_stream.call_args_list[1].args[1][-1]["content"]
             self.assertIn("13,974 tok (13,950 in / 24 out)", turn2_user)
             self.assertTrue(turn2_user.endswith("beta"))
-            # Session history stays clean without meter prefix.
-            self.assertEqual(cx_sess.messages[2]["content"], "beta")
+            self.assertEqual(vela.strip_turn_prefixes(cx_sess.messages[2]["content"]), "beta")
 
     def test_commands_removed_and_plan_review_cwd_behavior(self) -> None:
         import re
@@ -1041,8 +1071,10 @@ class FreehandSessionTests(unittest.TestCase):
                 sess.handle_line("/review diff")
                 sess.handle_line(f"/cwd {other}")
 
-            self.assertTrue(m_stream.call_args_list[0].args[1][0]["content"].startswith(PREFIXES["plan"]))
-            self.assertTrue(m_stream.call_args_list[1].args[1][-1]["content"].startswith(PREFIXES["review"]))
+            import vela
+
+            self.assertTrue(vela.strip_turn_prefixes(m_stream.call_args_list[0].args[1][0]["content"]).startswith(PREFIXES["plan"]))
+            self.assertTrue(vela.strip_turn_prefixes(m_stream.call_args_list[1].args[1][-1]["content"]).startswith(PREFIXES["review"]))
             self.assertNotIn("sandbox", m_stream.call_args_list[0].kwargs)
             self.assertNotIn("sandbox", m_stream.call_args_list[1].kwargs)
             self.assertEqual(sess.cwd, other.resolve())

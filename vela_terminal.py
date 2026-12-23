@@ -65,6 +65,7 @@ def account_text(pid, data):
         "anthropic_api": "Anthropic",
         "openai_api": "OpenAI",
         "gemini_api": "Gemini API",
+        "openai_compat": "OpenAI-Compat",
     }
     limits = [
         f"{b['name']}  {b['remaining_pct']:g}% left"
