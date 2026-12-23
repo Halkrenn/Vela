@@ -1,14 +1,17 @@
 from __future__ import annotations
 import base64
+import copy
 import hashlib
 import html
 import json
+import mimetypes
 import os
 import queue
 import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -36,11 +39,22 @@ GLOG_RE = re.compile(r"^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 BASH_MAX_OUTPUT_CHARS = 30_000
 BASH_TOOL_DESCRIPTION = "Execute a bash command in the workspace directory."
-MAX_TOOL_ROUNDS = 64
-AGY_FREEHAND_AGENT_BODY = (
+DEFAULT_MAX_TOOL_ROUNDS = 0
+MAX_TOOL_ROUNDS = DEFAULT_MAX_TOOL_ROUNDS
+DEFAULT_ANTHROPIC_MAX_TOKENS = 16384
+SUPPORTED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MB
+_IMAGE_EXT_MIMES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+AGY_MINIMAL_AGENT_BODY = (
     "---\n"
-    "name: vela-freehand\n"
-    "description: Minimal Vela freehand agent with shell execution only.\n"
+    "name: vela-shell\n"
+    "description: Minimal Vela agent with shell execution only.\n"
     "tools:\n"
     "  - run_command\n"
     "---\n"
@@ -76,6 +90,21 @@ _usage_tls = threading.local()
 
 _login_lock = threading.Lock()
 _login_sessions: dict[str, dict[str, Any]] = {}
+
+
+class TurnExecutionError(RuntimeError):
+    """Turn-level failure carrying partial telemetry accumulated before error or interruption."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_result: dict[str, Any] | None = None,
+        interrupted: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.partial_result: dict[str, Any] = dict(partial_result) if partial_result is not None else {}
+        self.interrupted: bool = bool(interrupted)
 
 
 def parse_codex_tokens_used(text: str) -> int | None:
@@ -437,8 +466,83 @@ def _clamp_bash_timeout(raw: Any, default: int = 120) -> int:
     return max(1, min(86400, value))
 
 
-def _kill_process_tree(proc: Any) -> str:
-    """Terminate a subprocess and its descendants, draining stdout without hanging."""
+def _kill_windows_descendants(root_pid: int) -> None:
+    """Terminate descendant processes of root_pid via Win32 Toolhelp snapshot (stdlib ctypes)."""
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        PROCESS_TERMINATE = 0x0001
+        INVALID_HANDLE_VALUE = wt.HANDLE(-1).value
+
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wt.DWORD),
+                ("cntUsage", wt.DWORD),
+                ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wt.DWORD),
+                ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD),
+                ("pcPriClassBase", wt.LONG),
+                ("dwFlags", wt.DWORD),
+                ("szExeFile", wt.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+        kernel32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+        kernel32.Process32FirstW.restype = wt.BOOL
+        kernel32.Process32NextW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+        kernel32.Process32NextW.restype = wt.BOOL
+        kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel32.OpenProcess.restype = wt.HANDLE
+        kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+        kernel32.TerminateProcess.restype = wt.BOOL
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return
+        children: dict[int, list[int]] = {}
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            if kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+                while True:
+                    children.setdefault(int(pe.th32ParentProcessID), []).append(int(pe.th32ProcessID))
+                    if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                        break
+        finally:
+            kernel32.CloseHandle(snap)
+
+        to_kill: list[int] = []
+        stack = [root_pid]
+        seen = {root_pid}
+        while stack:
+            cur = stack.pop()
+            for ch in children.get(cur, ()):
+                if ch not in seen:
+                    seen.add(ch)
+                    to_kill.append(ch)
+                    stack.append(ch)
+
+        for child_pid in reversed(to_kill):
+            handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, child_pid)
+            if handle:
+                try:
+                    kernel32.TerminateProcess(handle, 1)
+                finally:
+                    kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _kill_process_tree(proc: Any, *, drain: bool = True) -> str:
+    """Terminate a subprocess and its descendants, optionally draining stdout without hanging."""
     pid = getattr(proc, "pid", None)
     has_int_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
     if not _is_windows():
@@ -457,20 +561,31 @@ def _kill_process_tree(proc: Any) -> str:
                 pass
     else:
         if has_int_pid:
+            taskkill_ok = False
             try:
-                subprocess.run(
+                tk = subprocess.run(
                     ["taskkill", "/T", "/F", "/PID", str(pid)],
                     capture_output=True,
                     stdin=subprocess.DEVNULL,
                     timeout=5.0,
                     creationflags=NO_WINDOW,
                 )
+                taskkill_ok = tk.returncode == 0
             except (OSError, subprocess.SubprocessError):
-                pass
+                taskkill_ok = False
+            if not taskkill_ok:
+                _kill_windows_descendants(pid)
         try:
             proc.kill()
         except OSError:
             pass
+
+    if not drain:
+        try:
+            proc.wait(timeout=5.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return ""
 
     stdout = getattr(proc, "stdout", None)
     try:
@@ -485,14 +600,31 @@ def _kill_process_tree(proc: Any) -> str:
         return ""
 
 
+def _build_vela_env(cwd: Path, transcript_path: Path | None = None) -> dict[str, str]:
+    """Build subprocess environment with Vela workspace and transcript paths."""
+    env = dict(os.environ)
+    env["VELA_CWD"] = str(cwd)
+    if transcript_path is not None:
+        env["VELA_TRANSCRIPT"] = str(transcript_path)
+    else:
+        env.pop("VELA_TRANSCRIPT", None)
+    return env
+
+
 def _run_bash_tool(
     command: str,
     cwd: Path,
     timeout_seconds: Any = 120,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    transcript_path: Path | None = None,
+    deadline: float | None = None,
 ) -> str:
     """Run a shell command in cwd with timeout, event emission, and output truncation."""
-    _emit_event(on_event, {"type": "tool_start", "command": command.strip()})
+    if deadline is not None and (deadline - time.monotonic()) <= 0:
+        raise TimeoutError("Turn timed out.")
+    t0 = time.monotonic()
+    cmd_display = command.strip()
+    _emit_event(on_event, {"type": "tool_start", "command": cmd_display})
     timeout = _clamp_bash_timeout(timeout_seconds)
     bash_bin = find_bash_bin()
     is_win = _is_windows()
@@ -502,6 +634,9 @@ def _run_bash_tool(
         cmd = ["powershell.exe", "-NoProfile", "-Command", command]
     else:
         cmd = ["/bin/sh", "-c", command]
+
+    def _elapsed_ms() -> int:
+        return int((time.monotonic() - t0) * 1000)
 
     try:
         proc = subprocess.Popen(
@@ -513,25 +648,134 @@ def _run_bash_tool(
             encoding="utf-8",
             errors="replace",
             cwd=str(cwd),
+            env=_build_vela_env(cwd, transcript_path),
             creationflags=NO_WINDOW,
             start_new_session=(not is_win),
         )
     except OSError as exc:
+        _emit_event(
+            on_event,
+            {
+                "type": "tool_end",
+                "command": cmd_display,
+                "exit_code": -1,
+                "timed_out": False,
+                "elapsed_ms": _elapsed_ms(),
+            },
+        )
         return f"[error launching command: {exc}]\n[exit_code: -1]"
 
+    remaining: float | None = None
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _kill_process_tree(proc, drain=False)
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except (OSError, ValueError):
+                    pass
+            _emit_event(
+                on_event,
+                {
+                    "type": "tool_end",
+                    "command": cmd_display,
+                    "exit_code": -1,
+                    "timed_out": True,
+                    "elapsed_ms": _elapsed_ms(),
+                },
+            )
+            raise TimeoutError("Turn timed out.")
+        effective_timeout = min(float(timeout), remaining)
+    else:
+        effective_timeout = float(timeout)
+
+    stdout = proc.stdout
+    chunks: list[str] = []
+    emit_lock = threading.Lock()
+    stop_emitting = False
+
+    def _reader() -> None:
+        if stdout is None:
+            return
+        try:
+            for chunk in iter(stdout.readline, ""):
+                if not chunk:
+                    break
+                with emit_lock:
+                    if stop_emitting:
+                        return
+                    chunks.append(chunk)
+                    _emit_event(
+                        on_event,
+                        {"type": "tool_output", "command": cmd_display, "chunk": chunk},
+                    )
+        except (OSError, ValueError):
+            pass
+
+    reader = threading.Thread(target=_reader, name="VelaBashReader", daemon=True)
+    reader.start()
+
     timed_out = False
+    joined = False
     try:
-        output, _ = proc.communicate(timeout=timeout)
-        rc = proc.returncode if isinstance(proc.returncode, int) else 0
+        rc = proc.wait(timeout=effective_timeout)
+        if not isinstance(rc, int):
+            rc = 0
+        reader.join(timeout=2.0)
+        joined = True
     except subprocess.TimeoutExpired:
+        _kill_process_tree(proc, drain=False)
+        reader.join(timeout=2.0)
+        joined = True
+        is_turn_timeout = deadline is not None and (
+            time.monotonic() >= deadline or (remaining is not None and remaining < float(timeout))
+        )
+        if is_turn_timeout:
+            with emit_lock:
+                stop_emitting = True
+                _emit_event(
+                    on_event,
+                    {
+                        "type": "tool_end",
+                        "command": cmd_display,
+                        "exit_code": -1,
+                        "timed_out": True,
+                        "elapsed_ms": _elapsed_ms(),
+                    },
+                )
+            raise TimeoutError("Turn timed out.")
         timed_out = True
-        output = _kill_process_tree(proc)
         rc = -1
     except KeyboardInterrupt:
-        _kill_process_tree(proc)
+        _kill_process_tree(proc, drain=False)
+        reader.join(timeout=2.0)
+        joined = True
         raise
+    finally:
+        if not joined:
+            reader.join(timeout=2.0)
+        with emit_lock:
+            stop_emitting = True
+        if stdout is not None and not reader.is_alive():
+            try:
+                stdout.close()
+            except (OSError, ValueError):
+                pass
 
-    text = output or ""
+    with emit_lock:
+        text = "".join(chunks)
+        _emit_event(
+            on_event,
+            {
+                "type": "tool_end",
+                "command": cmd_display,
+                "exit_code": rc,
+                "timed_out": timed_out,
+                "elapsed_ms": _elapsed_ms(),
+            },
+        )
+
     if len(text) > BASH_MAX_OUTPUT_CHARS:
         half = BASH_MAX_OUTPUT_CHARS // 2
         omitted = len(text) - BASH_MAX_OUTPUT_CHARS
@@ -927,6 +1171,14 @@ def logout_oauth(provider: str, env_path: Path | None = None) -> dict[str, Any]:
         invalidate_model_cache()
         return {"ok": True}
 
+    if provider == "openai_compat":
+        write_env_keys(
+            env_path or (BASE_DIR / ".env"),
+            {"OPENAI_COMPAT_BASE_URL": "__CLEAR__", "OPENAI_COMPAT_API_KEY": "__CLEAR__"},
+        )
+        invalidate_model_cache()
+        return {"ok": True}
+
     if provider == "chatgpt_oauth":
         bin_path = find_codex_bin()
         cmd = [bin_path, "logout"] if bin_path else []
@@ -1043,6 +1295,18 @@ def get_all_provider_statuses(env_path: Path) -> list[dict[str, Any]]:
             "detail": detail,
             **sess,
         })
+    compat_url = (env_dict.get("OPENAI_COMPAT_BASE_URL") or os.environ.get("OPENAI_COMPAT_BASE_URL") or "").strip()
+    statuses.append({
+        "id": "openai_compat",
+        "label": "OpenAI-Compatible API",
+        "kind": "api_key",
+        "installed": True,
+        "authenticated": bool(compat_url),
+        "detail": compat_url if compat_url else "OPENAI_COMPAT_BASE_URL not set",
+        "login_in_progress": False,
+        "auth_url": None,
+        "login_detail": None,
+    })
     return statuses
 
 
@@ -1204,12 +1468,51 @@ def _fetch_anthropic_api_models(env_path: Path) -> list[dict[str, Any]]:
     return _extract_model_list_items(items, "anthropic_api")
 
 
+def _compat_endpoints(base_url: str) -> tuple[str, str]:
+    """Normalize an OpenAI-compatible base URL into (chat_completions_url, models_url)."""
+    base = (base_url or "").strip().rstrip("/")
+    if not base:
+        raise RuntimeError("OPENAI_COMPAT_BASE_URL is not configured.")
+    suffix = "/chat/completions"
+    if base.lower().endswith(suffix):
+        chat_url = base
+        models_url = base[: -len(suffix)] + "/models"
+    else:
+        chat_url = base + suffix
+        models_url = base + "/models"
+    return chat_url, models_url
+
+
+def _fetch_openai_compat_models(env_path: Path) -> list[dict[str, Any]]:
+    base_url = _resolve_key(env_path, "OPENAI_COMPAT_BASE_URL")
+    if not base_url:
+        return []
+    key = _resolve_key(env_path, "OPENAI_COMPAT_API_KEY")
+    headers = {"Authorization": f"Bearer {key}"} if key else None
+    try:
+        _, models_url = _compat_endpoints(base_url)
+        data = _http_json(models_url, headers=headers)
+        if isinstance(data, dict):
+            items = data.get("data") or []
+        elif isinstance(data, list):
+            items = data
+        else:
+            items = []
+        return _extract_model_list_items(items, "openai_compat")
+    except Exception:
+        return []
+
+
 def _provider_fingerprint(pid: str, env_path: Path) -> str:
     if pid == "chatgpt_oauth":
         auth = Path.home() / ".codex" / "auth.json"
         return str(auth.stat().st_mtime) if auth.exists() else "none"
     if pid == "google_oauth":
         return "oauth"
+    if pid == "openai_compat":
+        base_url = _resolve_key(env_path, "OPENAI_COMPAT_BASE_URL")
+        key = _resolve_key(env_path, "OPENAI_COMPAT_API_KEY")
+        return str(hash((base_url, key)))
     key_map = {
         "openrouter": "OPENROUTER_API_KEY",
         "openai_api": "OPENAI_API_KEY",
@@ -1230,6 +1533,7 @@ def discover_all_models(env_path: Path, force_refresh: bool = False) -> dict[str
         "openai_api": lambda: _fetch_openai_api_models(env_path),
         "gemini_api": lambda: _fetch_gemini_api_models(env_path),
         "anthropic_api": lambda: _fetch_anthropic_api_models(env_path),
+        "openai_compat": lambda: _fetch_openai_compat_models(env_path),
     }
 
     now = time.monotonic()
@@ -1252,7 +1556,7 @@ def discover_all_models(env_path: Path, force_refresh: bool = False) -> dict[str
         except Exception as exc:
             return ({**st, "count": 0, "error": str(exc)}, [])
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=7) as pool:
         results = list(pool.map(_load_one, statuses))
 
     provider_summaries = [r[0] for r in results]
@@ -1324,22 +1628,96 @@ def _normalize_chat_messages(
     return out
 
 
-def format_messages_for_cli(messages: list[dict[str, str]], system_prompt: str = "") -> str:
+def validate_image_path(path: Path | str, *, cwd: Path | None = None) -> dict[str, str]:
+    """Validate an image attachment path and return lightweight {path, mime} metadata."""
+    raw = Path(path).expanduser()
+    resolved = (Path(cwd) / raw).resolve() if (cwd is not None and not raw.is_absolute()) else raw.resolve()
+    if not resolved.is_file():
+        raise ValueError(f"Image file not found: {resolved}")
+    size = resolved.stat().st_size
+    if size <= 0:
+        raise ValueError(f"Image file is empty (0 bytes): {resolved}")
+    if size > MAX_IMAGE_BYTES:
+        size_mb = size / (1024 * 1024)
+        raise ValueError(f"Image file exceeds 20 MB limit ({size_mb:.1f} MB): {resolved}")
+    mime = mimetypes.guess_type(str(resolved))[0]
+    if mime not in SUPPORTED_IMAGE_MIMES:
+        mime = _IMAGE_EXT_MIMES.get(resolved.suffix.lower())
+    if mime not in SUPPORTED_IMAGE_MIMES:
+        supported = ", ".join(sorted(SUPPORTED_IMAGE_MIMES))
+        raise ValueError(f"Unsupported image format for {resolved.name}. Supported formats: {supported}")
+    return {"path": str(resolved), "mime": mime}
+
+
+def load_image_attachment(path: Path | str, *, cwd: Path | None = None) -> dict[str, str]:
+    """Validate and base64-encode an image attachment lazily for provider API requests."""
+    info = validate_image_path(path, cwd=cwd)
+    b64 = base64.b64encode(Path(info["path"]).read_bytes()).decode("ascii")
+    return {"path": info["path"], "mime": info["mime"], "data_b64": b64}
+
+
+def _load_message_images(msg: dict[str, Any]) -> list[dict[str, str]]:
+    raw_imgs = msg.get("images")
+    if not isinstance(raw_imgs, list) or not raw_imgs:
+        return []
+    loaded: list[dict[str, str]] = []
+    for img in raw_imgs:
+        if isinstance(img, dict) and isinstance(img.get("path"), str) and img["path"].strip():
+            loaded.append(load_image_attachment(img["path"]))
+    return loaded
+
+
+def _format_image_notes(msg: dict[str, Any]) -> list[str]:
+    raw_imgs = msg.get("images")
+    if not isinstance(raw_imgs, list) or not raw_imgs:
+        return []
+    notes: list[str] = []
+    for img in raw_imgs:
+        if isinstance(img, dict) and isinstance(img.get("path"), str) and img["path"].strip():
+            notes.append(f"[attached image: {img['path']}]")
+    return notes
+
+
+def format_messages_for_cli(messages: list[dict[str, Any]], system_prompt: str = "") -> str:
     """Format conversation history into a clean prompt string for CLI-backed OAuth models."""
-    cleaned = [
-        {"role": str(m.get("role") or "user").strip().lower(), "content": str(m.get("content") or "").strip()}
-        for m in messages
-        if str(m.get("content") or "").strip()
-    ]
-    if not system_prompt.strip() and len(cleaned) == 1 and cleaned[0]["role"] == "user":
-        return cleaned[0]["content"]
+    cleaned: list[tuple[str, str]] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "user").strip().lower()
+        content = str(m.get("content") or "").strip()
+        if role == "tool":
+            tname = str(m.get("name") or "bash")
+            cleaned.append((f"Tool ({tname})", content or "[empty]"))
+            continue
+        if role == "assistant" and m.get("tool_calls"):
+            pieces: list[str] = []
+            if content:
+                pieces.append(content)
+            for tc in m["tool_calls"]:
+                if isinstance(tc, dict):
+                    tc_name = str(tc.get("name") or "tool")
+                    tc_args = tc.get("arguments")
+                    args_str = tc_args if isinstance(tc_args, str) else json.dumps(tc_args, ensure_ascii=False)
+                    pieces.append(f"[tool_call {tc_name}: {args_str}]")
+            if pieces:
+                cleaned.append(("Assistant", "\n".join(pieces)))
+            continue
+        if role == "user":
+            img_notes = _format_image_notes(m)
+            if img_notes:
+                content = "\n".join([c for c in (content, *img_notes) if c])
+        if not content:
+            continue
+        label = "User" if role == "user" else ("Assistant" if role == "assistant" else role.capitalize())
+        cleaned.append((label, content))
+    if not system_prompt.strip() and len(cleaned) == 1 and cleaned[0][0] == "User":
+        return cleaned[0][1]
     parts: list[str] = []
     if system_prompt.strip():
         parts.append(system_prompt.strip())
-    for msg in cleaned:
-        role = msg["role"]
-        label = "User" if role == "user" else ("Assistant" if role == "assistant" else role.capitalize())
-        parts.append(f"{label}: {msg['content']}")
+    for label, content in cleaned:
+        parts.append(f"{label}: {content}")
     return "\n\n".join(parts)
 
 
@@ -1482,9 +1860,42 @@ def _call_anthropic_api(
     return "\n".join(str(b.get("text", "")) for b in blocks if b.get("type") == "text").strip()
 
 
+def _call_openai_compat_api(
+    slug: str,
+    prompt_or_messages: str | list[dict[str, str]],
+    env_path: Path,
+    system_prompt: str = "",
+) -> str:
+    base_url = _resolve_key(env_path, "OPENAI_COMPAT_BASE_URL")
+    chat_url, _ = _compat_endpoints(base_url)
+    key = _resolve_key(env_path, "OPENAI_COMPAT_API_KEY")
+    headers = {"Authorization": f"Bearer {key}"} if key else None
+    msgs = _normalize_chat_messages(prompt_or_messages, system_prompt=system_prompt)
+    _usage_tls.last = None
+    data = _http_json(
+        chat_url,
+        method="POST",
+        headers=headers,
+        payload={"model": slug, "messages": msgs},
+        timeout_s=60.0,
+    )
+    usage = data.get("usage") or {}
+    if isinstance(usage, dict) and usage.get("total_tokens") is not None:
+        _usage_tls.last = {"tokens": int(usage["total_tokens"]), "usd": None}
+    return str(data["choices"][0]["message"]["content"]).strip()
+
+
 def _resolve_provider_and_slug(model_spec: str, env_path: Path) -> tuple[str, str]:
     spec = model_spec.strip()
-    known = {"chatgpt_oauth", "google_oauth", "openrouter", "openai_api", "gemini_api", "anthropic_api"}
+    known = {
+        "chatgpt_oauth",
+        "google_oauth",
+        "openrouter",
+        "openai_api",
+        "gemini_api",
+        "anthropic_api",
+        "openai_compat",
+    }
     if ":" in spec:
         prefix, slug = spec.split(":", 1)
         if prefix in known and slug:
@@ -1521,6 +1932,8 @@ def _resolve_provider_and_slug(model_spec: str, env_path: Path) -> tuple[str, st
         return "openai_api", spec
     if _resolve_key(env_path, "ANTHROPIC_API_KEY"):
         return "anthropic_api", spec
+    if _resolve_key(env_path, "OPENAI_COMPAT_BASE_URL"):
+        return "openai_compat", spec
     raise RuntimeError(f"No active credential found for model '{model_spec}'. Connect OAuth or add an API key in Settings.")
 
 
@@ -1547,6 +1960,8 @@ def call_model_messages(
         reply = _call_gemini_api(slug, messages, env_path, system_prompt=system_prompt)
     elif provider == "anthropic_api":
         reply = _call_anthropic_api(slug, messages, env_path, system_prompt=system_prompt)
+    elif provider == "openai_compat":
+        reply = _call_openai_compat_api(slug, messages, env_path, system_prompt=system_prompt)
     else:
         raise ValueError(f"Unsupported provider: {provider}")
 
@@ -1636,13 +2051,15 @@ class CodexAppServerSession:
     def __init__(
         self,
         cwd: Path | str | None = None,
-        timeout_s: float = 600.0,
+        timeout_s: float = 0.0,
         *,
         sandbox: str = "yolo",
+        transcript_path: Path | str | None = None,
     ) -> None:
         _ = sandbox
         self.cwd = Path(cwd) if cwd else BASE_DIR
         self.timeout_s = timeout_s
+        self.transcript_path: Path | None = Path(transcript_path) if transcript_path is not None else None
         self.proc: subprocess.Popen[str] | None = None
         self.thread_id: str | None = None
         self.model_slug: str = ""
@@ -1655,12 +2072,19 @@ class CodexAppServerSession:
         self._notifs: queue.Queue[dict[str, Any]] = queue.Queue()
         self._reader_thread: threading.Thread | None = None
 
-    def set_context(self, cwd: Path | str | None = None, sandbox: str | None = None) -> None:
-        """Update cwd; resets the thread when cwd changes so Codex applies it. Legacy sandbox arg is ignored."""
+    def set_context(
+        self,
+        cwd: Path | str | None = None,
+        sandbox: str | None = None,
+        transcript_path: Path | str | None = None,
+    ) -> None:
+        """Update cwd/transcript_path; resets the thread when cwd changes so Codex applies it. Legacy sandbox arg is ignored."""
         _ = sandbox
         if cwd is not None and Path(cwd) != self.cwd:
             self.cwd = Path(cwd)
             self.thread_id = None
+        if transcript_path is not None:
+            self.transcript_path = Path(transcript_path)
 
     def reset_thread(self) -> None:
         """Clear the active thread ID while keeping the warm app-server process running."""
@@ -1734,6 +2158,7 @@ class CodexAppServerSession:
         self.proc = subprocess.Popen(
             cmd,
             cwd=str(self.cwd),
+            env=_build_vela_env(self.cwd, self.transcript_path),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1826,34 +2251,73 @@ class CodexAppServerSession:
     ) -> dict[str, Any]:
         """Run one streaming turn on the warm Codex app-server thread."""
         effective_timeout = float(timeout_s if timeout_s is not None else self.timeout_s)
-        _emit_event(on_event, {"type": "status", "text": "thinking"})
-        tid = self._ensure_thread(model_slug, base_instructions=base_instructions)
-        turn_res = self._request(
-            "turn/start",
-            {"threadId": tid, "input": [{"type": "text", "text": user_text}]},
-            timeout=20.0,
-        )
-        turn_obj = turn_res.get("turn") or {}
-        self._active_turn_id = str(turn_obj.get("id") or "") or None
+        deadline = (time.monotonic() + effective_timeout) if effective_timeout > 0 else None
+        t0 = time.monotonic()
 
         chunks: list[str] = []
         total_tokens: int | None = None
         input_tokens: int | None = None
         output_tokens: int | None = None
+        cached_tokens: int | None = None
+        tool_rounds = 0
+        tool_calls = 0
+        in_tool_round = False
         rate_limit_used_pct: int | None = None
         finish_reason: str | None = None
         saw_reasoning = False
-        deadline = time.monotonic() + effective_timeout
-        changes = {}
+        changes: dict[str, Any] = {}
+
+        def _build_partial() -> dict[str, Any]:
+            reply_so_far = "".join(chunks).strip()
+            return {
+                "provider": "chatgpt_oauth",
+                "model": f"chatgpt_oauth:{model_slug}",
+                "reply": reply_so_far,
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                "tokens": total_tokens,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cached_tokens": cached_tokens,
+                "cache_write_tokens": None,
+                "usd": 0.0,
+                "tool_rounds": tool_rounds,
+                "tool_calls": tool_calls,
+                "rate_limit_used_pct": rate_limit_used_pct,
+                "finish_reason": finish_reason,
+                "warning": _empty_reply_warning(reply_so_far, saw_reasoning=saw_reasoning),
+                "transcript_messages": None,
+            }
 
         try:
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    self.interrupt_turn()
+            if deadline is not None and (deadline - time.monotonic()) <= 0:
+                raise TimeoutError(f"Codex turn timed out after {effective_timeout:.0f}s.")
+            _emit_event(on_event, {"type": "status", "text": "thinking"})
+            tid = self._ensure_thread(model_slug, base_instructions=base_instructions)
+            req_timeout = 20.0
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
                     raise TimeoutError(f"Codex turn timed out after {effective_timeout:.0f}s.")
+                req_timeout = min(20.0, rem)
+            turn_res = self._request(
+                "turn/start",
+                {"threadId": tid, "input": [{"type": "text", "text": user_text}]},
+                timeout=req_timeout,
+            )
+            turn_obj = turn_res.get("turn") or {}
+            self._active_turn_id = str(turn_obj.get("id") or "") or None
+
+            while True:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.interrupt_turn()
+                        raise TimeoutError(f"Codex turn timed out after {effective_timeout:.0f}s.")
+                    wait_timeout = min(0.2, remaining)
+                else:
+                    wait_timeout = 0.2
                 try:
-                    msg = self._notifs.get(timeout=min(0.2, remaining))
+                    msg = self._notifs.get(timeout=wait_timeout)
                 except queue.Empty:
                     if self.proc and self.proc.poll() is not None:
                         raise RuntimeError("Codex app-server terminated unexpectedly.")
@@ -1872,20 +2336,27 @@ class CodexAppServerSession:
                     if itype == "fileChange":
                         changes[item.get("id")] = item.get("changes")
                     elif itype == "reasoning":
+                        in_tool_round = False
                         saw_reasoning = True
                         _emit_event(on_event, {"type": "status", "text": "thinking"})
                     elif itype == "commandExecution":
+                        tool_calls += 1
+                        if not in_tool_round:
+                            tool_rounds += 1
+                            in_tool_round = True
                         cmd = _clean_shell_command(str(item.get("command") or ""))
                         if cmd:
                             _emit_event(on_event, {"type": "tool_start", "command": cmd})
                         _emit_event(on_event, {"type": "status", "text": "working"})
                     elif itype == "agentMessage":
+                        in_tool_round = False
                         phase = str(item.get("phase") or "")
                         _emit_event(
                             on_event,
                             {"type": "status", "text": "working" if phase == "commentary" else "responding"},
                         )
                 elif method == "item/agentMessage/delta":
+                    in_tool_round = False
                     delta = str(params.get("delta") or "")
                     if delta:
                         chunks.append(delta)
@@ -1905,6 +2376,11 @@ class CodexAppServerSession:
                             input_tokens = int(total_obj["inputTokens"])
                         if total_obj.get("outputTokens") is not None:
                             output_tokens = int(total_obj["outputTokens"])
+                        cached_val = total_obj.get("cachedInputTokens")
+                        if cached_val is None:
+                            cached_val = total_obj.get("cached_input_tokens")
+                        if cached_val is not None:
+                            cached_tokens = int(cached_val)
                         tot = total_obj.get("totalTokens")
                         if tot is not None:
                             total_tokens = int(tot)
@@ -1916,6 +2392,8 @@ class CodexAppServerSession:
                                 evt_usage["input_tokens"] = input_tokens
                             if output_tokens is not None:
                                 evt_usage["output_tokens"] = output_tokens
+                            if cached_tokens is not None:
+                                evt_usage["cached_tokens"] = cached_tokens
                             _emit_event(on_event, evt_usage)
                 elif method == "account/rateLimits/updated":
                     rl = params.get("rateLimits") or {}
@@ -1935,9 +2413,17 @@ class CodexAppServerSession:
                     if status and status.lower() not in {"completed", "complete"}:
                         finish_reason = status
                     break
-        except KeyboardInterrupt:
-            self.interrupt_turn()
+        except TurnExecutionError:
             raise
+        except KeyboardInterrupt as exc:
+            self.interrupt_turn()
+            raise TurnExecutionError("interrupted", partial_result=_build_partial(), interrupted=True) from exc
+        except Exception as exc:
+            raise TurnExecutionError(
+                str(exc) or exc.__class__.__name__,
+                partial_result=_build_partial(),
+                interrupted=False,
+            ) from exc
         finally:
             self._active_turn_id = None
 
@@ -1947,6 +2433,10 @@ class CodexAppServerSession:
             "tokens": total_tokens,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
+            "cached_tokens": cached_tokens,
+            "cache_write_tokens": None,
+            "tool_rounds": tool_rounds,
+            "tool_calls": tool_calls,
             "rate_limit_used_pct": rate_limit_used_pct,
             "finish_reason": finish_reason,
             "warning": _empty_reply_warning(reply, saw_reasoning=saw_reasoning),
@@ -1998,10 +2488,10 @@ def _atomic_write_text(path: Path, text: str, *, dir_mode: int | None = None) ->
                 pass
 
 
-def _ensure_agy_freehand_agent(agents_dir: Path | None = None) -> str | None:
-    """Write the static stripped-down vela-freehand AGY agent profile and return its name."""
+def _ensure_agy_shell_agent(agents_dir: Path | None = None) -> str | None:
+    """Write the static stripped-down vela-shell AGY agent profile and return its name."""
     target_dir = Path(agents_dir) if agents_dir is not None else (Path.home() / ".gemini" / "config" / "agents")
-    target_path = target_dir / "vela-freehand.md"
+    target_path = target_dir / "vela-shell.md"
     try:
         existing: str | None = None
         if target_path.exists():
@@ -2009,9 +2499,9 @@ def _ensure_agy_freehand_agent(agents_dir: Path | None = None) -> str | None:
                 existing = target_path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 existing = None
-        if existing != AGY_FREEHAND_AGENT_BODY:
-            _atomic_write_text(target_path, AGY_FREEHAND_AGENT_BODY)
-        return "vela-freehand"
+        if existing != AGY_MINIMAL_AGENT_BODY:
+            _atomic_write_text(target_path, AGY_MINIMAL_AGENT_BODY)
+        return "vela-shell"
     except OSError:
         return None
 
@@ -2025,64 +2515,14 @@ def _stream_google_oauth(
     agents_dir: Path | None = None,
     sandbox: str = "yolo",
     on_event: Callable[[dict[str, Any]], None] | None = None,
-    timeout_s: float = 600.0,
+    timeout_s: float = 0.0,
+    transcript_path: Path | None = None,
 ) -> dict[str, Any]:
     """Stream Google OAuth (`agy --output-format stream-json`) token deltas."""
     _ = sandbox
-    agy_bin = find_agy_bin()
-    if not agy_bin:
-        raise RuntimeError("agy CLI not found on PATH for Google OAuth.")
-    agent_name = (
-        _ensure_agy_freehand_agent(agents_dir=agents_dir)
-        if agents_dir is not None or Path(agy_bin).is_file()
-        else None
-    )
-    effective_prompt = prompt
-    if system_prompt.strip():
-        effective_prompt = f"{system_prompt.strip()}\n\n{prompt}" if prompt.strip() else system_prompt.strip()
-    cmd = [agy_bin, "--disable-slash-commands", "--dangerously-skip-permissions"]
-    if agent_name:
-        cmd.extend(["--agent", agent_name])
-    cmd.extend(["--output-format", "stream-json", "--model", slug, "-p", effective_prompt])
-
-    _emit_event(on_event, {"type": "status", "text": "thinking"})
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        creationflags=NO_WINDOW,
-    )
-    out_q: queue.Queue[str | None] = queue.Queue()
-    err_lines: list[str] = []
-
-    def _pump() -> None:
-        assert proc.stdout is not None
-        try:
-            for line in iter(proc.stdout.readline, ""):
-                out_q.put(line)
-        finally:
-            out_q.put(None)
-
-    def _pump_err() -> None:
-        if proc.stderr is None:
-            return
-        for raw_err in iter(proc.stderr.readline, ""):
-            cleaned = ANSI_RE.sub("", raw_err).strip()
-            if cleaned:
-                err_lines.append(cleaned)
-                if len(err_lines) > 20:
-                    del err_lines[0]
-
-    threading.Thread(target=_pump, daemon=True).start()
-    err_thread = threading.Thread(target=_pump_err, daemon=True)
-    err_thread.start()
+    t0 = time.monotonic()
     chunks: list[str] = []
+    err_lines: list[str] = []
     failed = False
     error_detail = ""
     finish_reason: str | None = None
@@ -2090,16 +2530,108 @@ def _stream_google_oauth(
     tokens: int | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
-    deadline = time.monotonic() + timeout_s
+    cached_tokens: int | None = None
+    tool_rounds = 0
+    tool_calls = 0
+    deadline = (time.monotonic() + timeout_s) if (timeout_s and timeout_s > 0) else None
+    proc: subprocess.Popen[str] | None = None
+    proc_killed = False
+
+    def _build_partial() -> dict[str, Any]:
+        reply_so_far = "".join(chunks).strip()
+        stderr_tail = " | ".join(err_lines[-3:])[:500]
+        return {
+            "provider": "google_oauth",
+            "model": f"google_oauth:{slug}",
+            "reply": reply_so_far,
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "tokens": tokens,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cached_tokens": cached_tokens,
+            "cache_write_tokens": None,
+            "usd": 0.0,
+            "tool_rounds": tool_rounds,
+            "tool_calls": tool_calls,
+            "rate_limit_used_pct": None,
+            "finish_reason": finish_reason,
+            "warning": _empty_reply_warning(reply_so_far, saw_reasoning=saw_reasoning, stderr_tail=stderr_tail),
+            "transcript_messages": None,
+        }
 
     try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                proc.terminate()
-                raise TimeoutError(f"agy timed out after {timeout_s:.0f}s.")
+        agy_bin = find_agy_bin()
+        if not agy_bin:
+            raise RuntimeError("agy CLI not found on PATH for Google OAuth.")
+        agent_name = (
+            _ensure_agy_shell_agent(agents_dir=agents_dir)
+            if agents_dir is not None or Path(agy_bin).is_file()
+            else None
+        )
+        effective_prompt = prompt
+        if system_prompt.strip():
+            effective_prompt = f"{system_prompt.strip()}\n\n{prompt}" if prompt.strip() else system_prompt.strip()
+        cmd = [agy_bin, "--disable-slash-commands", "--dangerously-skip-permissions"]
+        if agent_name:
+            cmd.extend(["--agent", agent_name])
+        cmd.extend(["--output-format", "stream-json", "--model", slug, "-p", effective_prompt])
+
+        _emit_event(on_event, {"type": "status", "text": "thinking"})
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=_build_vela_env(cwd, transcript_path),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=NO_WINDOW,
+            start_new_session=(not _is_windows()),
+        )
+        out_q: queue.Queue[str | None] = queue.Queue()
+
+        def _pump() -> None:
+            assert proc is not None and proc.stdout is not None
             try:
-                raw = out_q.get(timeout=min(0.2, remaining))
+                for line in iter(proc.stdout.readline, ""):
+                    out_q.put(line)
+            except (OSError, ValueError):
+                pass
+            finally:
+                out_q.put(None)
+
+        def _pump_err() -> None:
+            if proc is None or proc.stderr is None:
+                return
+            try:
+                for raw_err in iter(proc.stderr.readline, ""):
+                    cleaned = ANSI_RE.sub("", raw_err).strip()
+                    if cleaned:
+                        err_lines.append(cleaned)
+                        if len(err_lines) > 20:
+                            del err_lines[0]
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=_pump, daemon=True).start()
+        err_thread = threading.Thread(target=_pump_err, daemon=True)
+        err_thread.start()
+
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc_killed = True
+                    _kill_process_tree(proc, drain=False)
+                    raise TimeoutError(f"agy timed out after {timeout_s:.0f}s.")
+                wait_timeout = min(0.2, remaining)
+            else:
+                wait_timeout = 0.2
+            try:
+                raw = out_q.get(timeout=wait_timeout)
             except queue.Empty:
                 continue
             if raw is None:
@@ -2146,6 +2678,13 @@ def _stream_google_oauth(
                         input_tokens = int(usage["input_tokens"])
                     if usage.get("output_tokens") is not None:
                         output_tokens = int(usage["output_tokens"])
+                    cached_val = usage.get("cached_tokens")
+                    if cached_val is None:
+                        cached_val = usage.get("cached_input_tokens")
+                    if cached_val is None:
+                        cached_val = usage.get("cachedContentTokenCount")
+                    if cached_val is not None:
+                        cached_tokens = int(cached_val)
                     if usage.get("total_tokens") is not None:
                         tokens = int(usage["total_tokens"])
                     elif input_tokens is not None or output_tokens is not None:
@@ -2156,6 +2695,8 @@ def _stream_google_oauth(
                             evt_usage["input_tokens"] = input_tokens
                         if output_tokens is not None:
                             evt_usage["output_tokens"] = output_tokens
+                        if cached_tokens is not None:
+                            evt_usage["cached_tokens"] = cached_tokens
                         _emit_event(on_event, evt_usage)
                 if not chunks:
                     fallback_text = res_obj.get("response") or res_obj.get("text")
@@ -2163,27 +2704,40 @@ def _stream_google_oauth(
                         text = str(fallback_text)
                         chunks.append(text)
                         _emit_event(on_event, {"type": "delta", "text": text})
-    except KeyboardInterrupt:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-        raise
 
-    rc = proc.wait(timeout=10.0)
-    err_thread.join(timeout=1.0)
-    stderr_tail = " | ".join(err_lines[-3:])[:500]
-    reply = "".join(chunks).strip()
-    if rc != 0 or failed:
-        details = [d for d in (error_detail, stderr_tail) if d]
-        detail_msg = f": {' — '.join(details)}" if details else ""
-        base = f"agy exited with code {rc}" if rc else "agy reported a failed turn"
-        raise RuntimeError(f"{base}{detail_msg}")
+        rc = proc.wait(timeout=10.0)
+        err_thread.join(timeout=1.0)
+        stderr_tail = " | ".join(err_lines[-3:])[:500]
+        reply = "".join(chunks).strip()
+        if rc != 0 or failed:
+            details = [d for d in (error_detail, stderr_tail) if d]
+            detail_msg = f": {' — '.join(details)}" if details else ""
+            base = f"agy exited with code {rc}" if rc else "agy reported a failed turn"
+            raise RuntimeError(f"{base}{detail_msg}")
+    except TurnExecutionError:
+        raise
+    except KeyboardInterrupt as exc:
+        if proc is not None and not proc_killed:
+            _kill_process_tree(proc, drain=False)
+        raise TurnExecutionError("interrupted", partial_result=_build_partial(), interrupted=True) from exc
+    except Exception as exc:
+        if proc is not None and not proc_killed and proc.poll() is None:
+            _kill_process_tree(proc, drain=False)
+        raise TurnExecutionError(
+            str(exc) or exc.__class__.__name__,
+            partial_result=_build_partial(),
+            interrupted=False,
+        ) from exc
+
     return {
         "reply": reply,
         "tokens": tokens,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_write_tokens": None,
+        "tool_rounds": tool_rounds,
+        "tool_calls": tool_calls,
         "rate_limit_used_pct": None,
         "finish_reason": finish_reason,
         "warning": _empty_reply_warning(reply, saw_reasoning=saw_reasoning, stderr_tail=stderr_tail),
@@ -2196,8 +2750,30 @@ def _iter_sse_json(
     headers: dict[str, str],
     payload: dict[str, Any],
     timeout_s: float = 600.0,
+    deadline: float | None = None,
 ):
     """Yield parsed JSON objects from a Server-Sent Events POST response."""
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Turn timed out.")
+        sock_timeout: float | None = remaining
+    elif timeout_s is not None and timeout_s > 0:
+        sock_timeout = float(timeout_s)
+    else:
+        sock_timeout = 600.0
+
+    def _tighten_deadline(resp: Any) -> None:
+        if deadline is None:
+            return
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("Turn timed out.")
+        try:
+            resp.fp.raw._sock.settimeout(rem)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -2205,8 +2781,10 @@ def _iter_sse_json(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
+            _tighten_deadline(resp)
             for raw_line in resp:
+                _tighten_deadline(resp)
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line or line.startswith(":"):
                     continue
@@ -2225,10 +2803,18 @@ def _iter_sse_json(
                         yield obj
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"HTTP {exc.code} from {urllib.parse.urlsplit(url).hostname}") from exc
+    except (TimeoutError, socket.timeout) as exc:
+        if deadline is not None:
+            raise TimeoutError("Turn timed out.") from exc
+        raise
+    except urllib.error.URLError as exc:
+        if deadline is not None and isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise TimeoutError("Turn timed out.") from exc
+        raise
 
 
-def parse_valid_transcript(raw_text: str | None) -> list[dict[str, str]] | None:
-    """Parse and validate a non-empty transcript JSON list of user/assistant messages."""
+def parse_valid_transcript(raw_text: str | None) -> list[dict[str, Any]] | None:
+    """Parse and validate a non-empty canonical transcript JSON list."""
     if not raw_text:
         return None
     try:
@@ -2237,7 +2823,7 @@ def parse_valid_transcript(raw_text: str | None) -> list[dict[str, str]] | None:
         return None
     if not isinstance(data, list) or not data:
         return None
-    out: list[dict[str, str]] = []
+    out: list[dict[str, Any]] = []
     for item in data:
         if not isinstance(item, dict):
             return None
@@ -2246,18 +2832,106 @@ def parse_valid_transcript(raw_text: str | None) -> list[dict[str, str]] | None:
         if not isinstance(role, str) or not isinstance(content, str):
             return None
         role_norm = role.strip().lower()
-        if role_norm not in ("user", "assistant"):
-            return None
-        if not content.strip():
-            if role_norm == "assistant":
+        if role_norm == "user":
+            if not content.strip():
+                return None
+            entry: dict[str, Any] = {"role": "user", "content": content}
+            if "images" in item and item["images"] is not None:
+                raw_imgs = item["images"]
+                if not isinstance(raw_imgs, list):
+                    return None
+                valid_imgs: list[dict[str, str]] = []
+                for img in raw_imgs:
+                    if not isinstance(img, dict):
+                        return None
+                    img_path = img.get("path")
+                    img_mime = img.get("mime")
+                    if (
+                        not isinstance(img_path, str)
+                        or not img_path.strip()
+                        or not isinstance(img_mime, str)
+                        or not img_mime.strip()
+                    ):
+                        return None
+                    valid_imgs.append({"path": img_path, "mime": img_mime})
+                if valid_imgs:
+                    entry["images"] = valid_imgs
+            out.append(entry)
+        elif role_norm == "assistant":
+            valid_tcs: list[dict[str, Any]] = []
+            if "tool_calls" in item and item["tool_calls"] is not None:
+                raw_tcs = item["tool_calls"]
+                if not isinstance(raw_tcs, list):
+                    return None
+                for tc in raw_tcs:
+                    if not isinstance(tc, dict):
+                        return None
+                    tc_id = tc.get("id")
+                    tc_name = tc.get("name")
+                    tc_args = tc.get("arguments")
+                    if (
+                        not isinstance(tc_id, str)
+                        or not tc_id.strip()
+                        or not isinstance(tc_name, str)
+                        or not tc_name.strip()
+                        or not isinstance(tc_args, (dict, str))
+                    ):
+                        return None
+                    tc_copy = copy.deepcopy(tc)
+                    tc_copy["id"] = tc_id.strip()
+                    tc_copy["name"] = tc_name.strip()
+                    valid_tcs.append(tc_copy)
+            valid_thinking: list[dict[str, Any]] = []
+            if "thinking" in item and item["thinking"] is not None:
+                raw_thinking = item["thinking"]
+                if not isinstance(raw_thinking, list) or any(not isinstance(b, dict) for b in raw_thinking):
+                    return None
+                valid_thinking = copy.deepcopy(raw_thinking)
+            valid_gemini_parts: list[dict[str, Any]] = []
+            if "gemini_parts" in item and item["gemini_parts"] is not None:
+                raw_gparts = item["gemini_parts"]
+                if not isinstance(raw_gparts, list) or any(not isinstance(p, dict) for p in raw_gparts):
+                    return None
+                valid_gemini_parts = copy.deepcopy(raw_gparts)
+            if not content.strip() and not valid_tcs and not valid_gemini_parts:
                 continue
+            entry = {"role": "assistant", "content": content}
+            if valid_tcs:
+                entry["tool_calls"] = valid_tcs
+            if valid_thinking:
+                entry["thinking"] = valid_thinking
+            if valid_gemini_parts:
+                entry["gemini_parts"] = valid_gemini_parts
+            out.append(entry)
+        elif role_norm == "tool":
+            tcid = item.get("tool_call_id")
+            if not isinstance(tcid, str) or not tcid.strip():
+                return None
+            raw_name = item.get("name")
+            if raw_name is None:
+                tname = "bash"
+            elif isinstance(raw_name, str):
+                tname = raw_name.strip() or "bash"
+            else:
+                return None
+            entry = {
+                "role": "tool",
+                "tool_call_id": tcid.strip(),
+                "name": tname,
+                "content": content,
+            }
+            if "is_error" in item and item["is_error"] is not None:
+                if not isinstance(item["is_error"], bool):
+                    return None
+                entry["is_error"] = item["is_error"]
+            out.append(entry)
+        else:
             return None
-        out.append({"role": role_norm, "content": content})
     return out or None
 
 
-def load_valid_transcript(path: Path | None) -> list[dict[str, str]] | None:
-    """Load and validate a non-empty transcript JSON list of user/assistant messages."""
+def load_valid_transcript(path: Path | None) -> list[dict[str, Any]] | None:
+    """Load and validate a non-empty canonical transcript JSON list."""
     return parse_valid_transcript(_read_raw_transcript(path))
 
 
@@ -2292,6 +2966,8 @@ def _execute_bash_call(
     preset: Any,
     cwd: Path,
     on_event: Callable[[dict[str, Any]], None] | None,
+    transcript_path: Path | None = None,
+    deadline: float | None = None,
 ) -> tuple[dict[str, Any], str, bool]:
     parsed, err = _parse_tool_args(raw_args, preset)
     if err is not None:
@@ -2307,104 +2983,782 @@ def _execute_bash_call(
         cwd,
         timeout_seconds=parsed.get("timeout_seconds", 120),
         on_event=on_event,
+        transcript_path=transcript_path,
+        deadline=deadline,
     )
     return parsed, out, False
 
 
+def _coerce_tool_args_dict(raw_args: Any) -> dict[str, Any]:
+    """Coerce canonical tool call arguments (dict or JSON string) into a dict."""
+    if isinstance(raw_args, dict):
+        return copy.deepcopy(raw_args)
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                return parsed
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return {}
+
+
+def _sanitize_canonical_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sanitize canonical messages so tool calls and tool results are strictly paired across all APIs."""
+    out: list[dict[str, Any]] = []
+    n = len(messages)
+    i = 0
+    while i < n:
+        msg = messages[i]
+        if not isinstance(msg, dict):
+            i += 1
+            continue
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "system":
+            content = str(msg.get("content") or "")
+            if content.strip():
+                out.append({"role": "system", "content": content})
+            i += 1
+            continue
+        if role == "user":
+            content = str(msg.get("content") or "")
+            raw_imgs = msg.get("images")
+            has_images = isinstance(raw_imgs, list) and bool(raw_imgs)
+            if content.strip() or has_images:
+                user_entry: dict[str, Any] = {"role": "user", "content": content}
+                if has_images:
+                    user_entry["images"] = copy.deepcopy(raw_imgs)
+                out.append(user_entry)
+            i += 1
+            continue
+        if role == "tool":
+            # Any tool message encountered outside an immediately preceding assistant tool_calls turn is orphaned.
+            i += 1
+            continue
+        if role == "assistant":
+            raw_tcs = msg.get("tool_calls")
+            content = str(msg.get("content") or "")
+            raw_thinking = msg.get("thinking")
+            thinking = (
+                copy.deepcopy(raw_thinking)
+                if isinstance(raw_thinking, list) and all(isinstance(b, dict) for b in raw_thinking) and raw_thinking
+                else None
+            )
+            raw_gparts = msg.get("gemini_parts")
+            gparts = (
+                copy.deepcopy(raw_gparts)
+                if isinstance(raw_gparts, list) and all(isinstance(p, dict) for p in raw_gparts) and raw_gparts
+                else None
+            )
+
+            if not isinstance(raw_tcs, list) or not raw_tcs:
+                non_fc = (
+                    [p for p in gparts if not isinstance(p.get("functionCall"), dict)]
+                    if gparts
+                    else []
+                )
+                if content.strip():
+                    plain_asst: dict[str, Any] = {"role": "assistant", "content": content}
+                    if thinking:
+                        plain_asst["thinking"] = thinking
+                    if non_fc:
+                        plain_asst["gemini_parts"] = non_fc
+                    out.append(plain_asst)
+                elif non_fc:
+                    out.append({"role": "assistant", "content": content, "gemini_parts": non_fc})
+                i += 1
+                continue
+
+            valid_tcs: list[tuple[int, dict[str, Any]]] = []
+            seen_ids: set[str] = set()
+            for orig_idx, tc in enumerate(raw_tcs):
+                if not isinstance(tc, dict):
+                    continue
+                tc_id = str(tc.get("id") or "").strip()
+                tc_name = str(tc.get("name") or "").strip()
+                if not tc_id or not tc_name or tc_id in seen_ids:
+                    continue
+                seen_ids.add(tc_id)
+                tc_copy = copy.deepcopy(tc)
+                tc_copy["id"] = tc_id
+                tc_copy["name"] = tc_name
+                if not isinstance(tc_copy.get("arguments"), (dict, str)):
+                    tc_copy["arguments"] = {}
+                valid_tcs.append((orig_idx, tc_copy))
+
+            # Collect immediately following consecutive tool result messages
+            matched_tools: dict[str, dict[str, Any]] = {}
+            j = i + 1
+            while j < n:
+                nxt = messages[j]
+                if not isinstance(nxt, dict):
+                    j += 1
+                    continue
+                if str(nxt.get("role") or "").strip().lower() != "tool":
+                    break
+                tid = str(nxt.get("tool_call_id") or "").strip()
+                if tid and tid in seen_ids and tid not in matched_tools:
+                    tname = str(nxt.get("name") or "").strip() or "bash"
+                    t_entry: dict[str, Any] = {
+                        "role": "tool",
+                        "tool_call_id": tid,
+                        "name": tname,
+                        "content": str(nxt.get("content") or ""),
+                    }
+                    if isinstance(nxt.get("is_error"), bool):
+                        t_entry["is_error"] = nxt["is_error"]
+                    matched_tools[tid] = t_entry
+                j += 1
+
+            kept_pairs = [(orig_idx, tc) for orig_idx, tc in valid_tcs if tc["id"] in matched_tools]
+            if kept_pairs:
+                kept_indices = {orig_idx for orig_idx, _ in kept_pairs}
+                kept_tcs = [tc for _, tc in kept_pairs]
+                asst_entry: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": kept_tcs,
+                }
+                if thinking:
+                    asst_entry["thinking"] = thinking
+                if gparts is not None:
+                    raw_fc_count = sum(1 for p in gparts if isinstance(p.get("functionCall"), dict))
+                    if raw_fc_count == len(raw_tcs):
+                        filtered_gparts: list[dict[str, Any]] = []
+                        fc_pos = 0
+                        for part in gparts:
+                            if isinstance(part.get("functionCall"), dict):
+                                if fc_pos in kept_indices:
+                                    filtered_gparts.append(part)
+                                fc_pos += 1
+                            else:
+                                filtered_gparts.append(part)
+                        if sum(1 for p in filtered_gparts if isinstance(p.get("functionCall"), dict)) == len(kept_tcs):
+                            asst_entry["gemini_parts"] = filtered_gparts
+                out.append(asst_entry)
+                for tc in kept_tcs:
+                    t_msg = matched_tools[tc["id"]]
+                    if not t_msg.get("name"):
+                        t_msg["name"] = tc["name"]
+                    out.append(t_msg)
+            else:
+                # None of its tool_calls had matching results: strip tool_calls; omit if empty text.
+                if content.strip():
+                    stripped_asst: dict[str, Any] = {"role": "assistant", "content": content}
+                    if thinking:
+                        stripped_asst["thinking"] = thinking
+                    out.append(stripped_asst)
+            i = j
+            continue
+
+        i += 1
+    return out
+
+
+def _build_openai_messages(
+    messages: list[dict[str, Any]],
+    system_prompt: str,
+) -> list[dict[str, Any]]:
+    sanitized = _sanitize_canonical_messages(messages)
+    out: list[dict[str, Any]] = []
+    if system_prompt.strip():
+        out.append({"role": "system", "content": system_prompt.strip()})
+    for msg in sanitized:
+        role = msg["role"]
+        content = str(msg.get("content") or "")
+        if role == "system":
+            if not system_prompt.strip() and content.strip():
+                out.append({"role": "system", "content": content.strip()})
+        elif role == "user":
+            loaded = _load_message_images(msg)
+            if loaded:
+                parts: list[dict[str, Any]] = []
+                if content.strip():
+                    parts.append({"type": "text", "text": content})
+                for img in loaded:
+                    parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{img['mime']};base64,{img['data_b64']}"},
+                    })
+                out.append({"role": "user", "content": parts})
+            elif content.strip():
+                out.append({"role": "user", "content": content})
+        elif role == "assistant":
+            tcs = msg.get("tool_calls")
+            if tcs:
+                oa_tcs: list[dict[str, Any]] = []
+                for tc in tcs:
+                    args = tc.get("arguments")
+                    args_str = args if isinstance(args, str) else json.dumps(args if args is not None else {}, ensure_ascii=False)
+                    oa_tcs.append({
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {"name": tc["name"], "arguments": args_str},
+                    })
+                out.append({
+                    "role": "assistant",
+                    "content": content if content else None,
+                    "tool_calls": oa_tcs,
+                })
+            elif content.strip():
+                out.append({"role": "assistant", "content": content})
+        elif role == "tool":
+            out.append({
+                "role": "tool",
+                "tool_call_id": msg["tool_call_id"],
+                "content": content,
+            })
+    return out
+
+
 def _build_anthropic_messages(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     system_prompt: str,
 ) -> tuple[list[str], list[dict[str, Any]]]:
+    sanitized = _sanitize_canonical_messages(messages)
     sys_parts = [system_prompt.strip()] if system_prompt.strip() else []
     api_msgs: list[dict[str, Any]] = []
-    for msg in messages:
-        role = str(msg.get("role") or "user").strip().lower()
-        content = str(msg.get("content") or "").strip()
-        if not content:
-            continue
-        if role == "system":
-            if not system_prompt.strip():
-                sys_parts.append(content)
-            continue
-        mapped_role = "assistant" if role == "assistant" else "user"
-        if api_msgs and api_msgs[-1]["role"] == mapped_role:
-            api_msgs[-1]["content"] += "\n\n" + content
+
+    def _to_blocks(val: Any) -> list[dict[str, Any]]:
+        if isinstance(val, list):
+            return list(val)
+        if isinstance(val, str) and val.strip():
+            return [{"type": "text", "text": val}]
+        return []
+
+    def _append_msg(role: str, content: str | list[dict[str, Any]]) -> None:
+        if isinstance(content, str) and not content.strip():
+            return
+        if isinstance(content, list) and not content:
+            return
+        if api_msgs and api_msgs[-1]["role"] == role:
+            prev_c = api_msgs[-1]["content"]
+            if isinstance(prev_c, str) and isinstance(content, str):
+                api_msgs[-1]["content"] = prev_c + "\n\n" + content
+            else:
+                prev_blocks = _to_blocks(prev_c)
+                next_blocks = _to_blocks(content)
+                if role == "assistant" and any(
+                    isinstance(b, dict) and b.get("type") not in ("thinking", "redacted_thinking")
+                    for b in prev_blocks
+                ):
+                    next_blocks = [
+                        b
+                        for b in next_blocks
+                        if not (isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking"))
+                    ]
+                api_msgs[-1]["content"] = prev_blocks + next_blocks
         else:
-            api_msgs.append({"role": mapped_role, "content": content})
+            api_msgs.append({"role": role, "content": content})
+
+    i = 0
+    n = len(sanitized)
+    while i < n:
+        msg = sanitized[i]
+        role = msg["role"]
+        content = str(msg.get("content") or "")
+        if role == "system":
+            if not system_prompt.strip() and content.strip():
+                sys_parts.append(content.strip())
+            i += 1
+            continue
+        if role == "user":
+            loaded = _load_message_images(msg)
+            if loaded:
+                blocks: list[dict[str, Any]] = [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": img["mime"],
+                            "data": img["data_b64"],
+                        },
+                    }
+                    for img in loaded
+                ]
+                if content.strip():
+                    blocks.append({"type": "text", "text": content.strip()})
+                _append_msg("user", blocks)
+            elif content.strip():
+                _append_msg("user", content.strip())
+            i += 1
+            continue
+        if role == "assistant":
+            tcs = msg.get("tool_calls") or []
+            thinking = msg.get("thinking") or []
+            if tcs or (thinking and content.strip()):
+                blocks: list[dict[str, Any]] = []
+                for tb in thinking:
+                    if not isinstance(tb, dict):
+                        continue
+                    if tb.get("type") == "redacted_thinking":
+                        blocks.append({"type": "redacted_thinking", "data": str(tb.get("data") or "")})
+                    elif tb.get("type") == "thinking":
+                        blocks.append({
+                            "type": "thinking",
+                            "thinking": str(tb.get("thinking") or ""),
+                            "signature": str(tb.get("signature") or ""),
+                        })
+                if content.strip():
+                    blocks.append({"type": "text", "text": content})
+                for tc in tcs:
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": tc["id"],
+                        "name": tc["name"],
+                        "input": _coerce_tool_args_dict(tc.get("arguments")),
+                    })
+                _append_msg("assistant", blocks)
+            elif content.strip():
+                _append_msg("assistant", content.strip())
+            i += 1
+            continue
+        if role == "tool":
+            tool_result_blocks: list[dict[str, Any]] = []
+            while i < n and sanitized[i]["role"] == "tool":
+                tmsg = sanitized[i]
+                block: dict[str, Any] = {
+                    "type": "tool_result",
+                    "tool_use_id": tmsg["tool_call_id"],
+                    "content": str(tmsg.get("content") or ""),
+                }
+                if tmsg.get("is_error"):
+                    block["is_error"] = True
+                tool_result_blocks.append(block)
+                i += 1
+            _append_msg("user", tool_result_blocks)
+            continue
+        i += 1
+
     if api_msgs and api_msgs[0]["role"] == "assistant":
         api_msgs.insert(0, {"role": "user", "content": "[conversation summary]"})
     return sys_parts, api_msgs
 
 
 def _build_gemini_contents(
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     system_prompt: str,
 ) -> tuple[list[str], list[dict[str, Any]]]:
+    sanitized = _sanitize_canonical_messages(messages)
     sys_parts = [system_prompt.strip()] if system_prompt.strip() else []
     contents: list[dict[str, Any]] = []
-    for msg in messages:
-        role = str(msg.get("role") or "user").strip().lower()
-        content = str(msg.get("content") or "").strip()
-        if not content:
-            continue
-        if role == "system":
-            if not system_prompt.strip():
-                sys_parts.append(content)
-            continue
-        mapped_role = "model" if role == "assistant" else "user"
-        if contents and contents[-1]["role"] == mapped_role:
-            contents[-1]["parts"][0]["text"] += "\n\n" + content
+
+    def _append_content(role: str, parts: list[dict[str, Any]]) -> None:
+        if not parts:
+            return
+        if contents and contents[-1]["role"] == role:
+            prev_parts = contents[-1]["parts"]
+            if (
+                len(prev_parts) == 1
+                and len(parts) == 1
+                and set(prev_parts[0]) == {"text"}
+                and set(parts[0]) == {"text"}
+            ):
+                prev_parts[0]["text"] += "\n\n" + parts[0]["text"]
+            else:
+                prev_parts.extend(parts)
         else:
-            contents.append({"role": mapped_role, "parts": [{"text": content}]})
+            contents.append({"role": role, "parts": parts})
+
+    i = 0
+    n = len(sanitized)
+    last_model_gparts: list[dict[str, Any]] | None = None
+    while i < n:
+        msg = sanitized[i]
+        role = msg["role"]
+        content = str(msg.get("content") or "")
+        if role == "system":
+            if not system_prompt.strip() and content.strip():
+                sys_parts.append(content.strip())
+            i += 1
+            continue
+        if role == "user":
+            last_model_gparts = None
+            loaded = _load_message_images(msg)
+            if loaded:
+                parts: list[dict[str, Any]] = [
+                    {
+                        "inlineData": {
+                            "mimeType": img["mime"],
+                            "data": img["data_b64"],
+                        }
+                    }
+                    for img in loaded
+                ]
+                if content.strip():
+                    parts.append({"text": content.strip()})
+                _append_content("user", parts)
+            elif content.strip():
+                _append_content("user", [{"text": content.strip()}])
+            i += 1
+            continue
+        if role == "assistant":
+            gparts = msg.get("gemini_parts")
+            tcs = msg.get("tool_calls") or []
+            if isinstance(gparts, list) and gparts:
+                cloned = copy.deepcopy(gparts)
+                last_model_gparts = cloned
+                _append_content("model", cloned)
+            elif tcs:
+                last_model_gparts = None
+                parts: list[dict[str, Any]] = []
+                if content.strip():
+                    parts.append({"text": content})
+                for tc in tcs:
+                    fc_part: dict[str, Any] = {
+                        "functionCall": {
+                            "id": tc["id"],
+                            "name": tc["name"],
+                            "args": _coerce_tool_args_dict(tc.get("arguments")),
+                        }
+                    }
+                    if isinstance(tc.get("thought_signature"), str) and tc["thought_signature"]:
+                        fc_part["thoughtSignature"] = tc["thought_signature"]
+                    parts.append(fc_part)
+                _append_content("model", parts)
+            elif content.strip():
+                last_model_gparts = None
+                _append_content("model", [{"text": content.strip()}])
+            i += 1
+            continue
+        if role == "tool":
+            fc_list = (
+                [p["functionCall"] for p in last_model_gparts if isinstance(p.get("functionCall"), dict)]
+                if last_model_gparts is not None
+                else None
+            )
+            response_parts: list[dict[str, Any]] = []
+            pos = 0
+            while i < n and sanitized[i]["role"] == "tool":
+                tmsg = sanitized[i]
+                resp_body: dict[str, Any] = {
+                    "name": str(tmsg.get("name") or "bash"),
+                    "response": {"output": str(tmsg.get("content") or "")},
+                }
+                if fc_list is not None:
+                    if pos < len(fc_list) and fc_list[pos].get("id"):
+                        resp_body["id"] = fc_list[pos]["id"]
+                else:
+                    if tmsg.get("tool_call_id"):
+                        resp_body["id"] = tmsg["tool_call_id"]
+                response_parts.append({"functionResponse": resp_body})
+                pos += 1
+                i += 1
+            last_model_gparts = None
+            _append_content("user", response_parts)
+            continue
+        i += 1
+
     if contents and contents[0]["role"] == "model":
         contents.insert(0, {"role": "user", "parts": [{"text": "[conversation summary]"}]})
     return sys_parts, contents
 
 
+def _apply_anthropic_cache_breakpoints(
+    system_parts: list[str],
+    tools_payload: list[dict[str, Any]],
+    full_msgs: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Attach Anthropic ephemeral prompt-cache breakpoints capped at <= 3 total markers."""
+    sys_text = "\n\n".join(p for p in system_parts if p)
+    sys_blocks: list[dict[str, Any]] = (
+        [{"type": "text", "text": sys_text, "cache_control": {"type": "ephemeral"}}]
+        if sys_text
+        else []
+    )
+
+    cloned_tools = copy.deepcopy(tools_payload)
+    for tool in cloned_tools:
+        if isinstance(tool, dict):
+            tool.pop("cache_control", None)
+    if cloned_tools and isinstance(cloned_tools[-1], dict):
+        cloned_tools[-1]["cache_control"] = {"type": "ephemeral"}
+
+    cloned_msgs = copy.deepcopy(full_msgs)
+    for msg in cloned_msgs:
+        if not isinstance(msg, dict):
+            continue
+        msg.pop("cache_control", None)
+        content = msg.get("content")
+        if isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict):
+                    blk.pop("cache_control", None)
+
+    if cloned_msgs:
+        last_msg = cloned_msgs[-1]
+        if isinstance(last_msg, dict):
+            content = last_msg.get("content")
+            if isinstance(content, str):
+                if content:
+                    last_msg["content"] = [
+                        {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}
+                    ]
+            elif isinstance(content, list):
+                for blk in reversed(content):
+                    if isinstance(blk, dict) and blk.get("type") not in ("thinking", "redacted_thinking"):
+                        blk["cache_control"] = {"type": "ephemeral"}
+                        break
+
+    return sys_blocks, cloned_tools, cloned_msgs
+
+
+def _apply_openrouter_claude_cache(msgs: list[dict[str, Any]], slug: str) -> list[dict[str, Any]]:
+    """Attach OpenRouter Anthropic ephemeral cache breakpoints (<= 2 total) for anthropic/* slugs only."""
+    if not slug.lower().startswith("anthropic/"):
+        return msgs
+
+    cloned = copy.deepcopy(msgs)
+    for msg in cloned:
+        if not isinstance(msg, dict):
+            continue
+        msg.pop("cache_control", None)
+        content = msg.get("content")
+        if isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict):
+                    blk.pop("cache_control", None)
+
+    def _tag_message(msg: dict[str, Any]) -> bool:
+        content = msg.get("content")
+        if isinstance(content, str):
+            if content:
+                msg["content"] = [
+                    {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}
+                ]
+                return True
+            return False
+        if isinstance(content, list):
+            for blk in reversed(content):
+                if isinstance(blk, dict) and blk.get("type") == "text":
+                    blk["cache_control"] = {"type": "ephemeral"}
+                    return True
+            for blk in reversed(content):
+                if isinstance(blk, dict):
+                    blk["cache_control"] = {"type": "ephemeral"}
+                    return True
+        return False
+
+    sys_idx: int | None = None
+    for i, msg in enumerate(cloned):
+        if isinstance(msg, dict) and msg.get("role") == "system":
+            if _tag_message(msg):
+                sys_idx = i
+            break
+
+    if cloned:
+        last_idx = len(cloned) - 1
+        last_msg = cloned[last_idx]
+        if isinstance(last_msg, dict) and last_idx != sys_idx and last_msg.get("role") != "system":
+            _tag_message(last_msg)
+
+    return cloned
+
+
+def _resolve_thinking_budget(env_path: Path) -> int | None:
+    """Resolve optional positive integer VELA_THINKING_BUDGET from .env or process environment."""
+    raw = _resolve_key(env_path, "VELA_THINKING_BUDGET")
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _resolve_max_rounds(explicit: int | None, env_path: Path) -> int:
+    """Resolve tool round limit (0 means unlimited) from explicit arg or VELA_MAX_ROUNDS."""
+    if explicit is not None:
+        return max(0, int(explicit))
+    raw = _resolve_key(env_path, "VELA_MAX_ROUNDS")
+    if not raw:
+        return DEFAULT_MAX_TOOL_ROUNDS
+    try:
+        val = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_TOOL_ROUNDS
+    return val if val >= 0 else DEFAULT_MAX_TOOL_ROUNDS
+
+
+def _resolve_max_tokens(provider: str, env_path: Path) -> int | None:
+    """Resolve max output tokens from VELA_MAX_TOKENS, defaulting Anthropic to 16384."""
+    raw = _resolve_key(env_path, "VELA_MAX_TOKENS")
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    if provider == "anthropic_api":
+        return DEFAULT_ANTHROPIC_MAX_TOKENS
+    return None
+
+
 def _stream_sse_api(
     provider: str,
     slug: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     env_path: Path,
     system_prompt: str = "",
     on_event: Callable[[dict[str, Any]], None] | None = None,
-    timeout_s: float = 600.0,
+    timeout_s: float = 0.0,
     cwd: Path | None = None,
     transcript_path: Path | None = None,
+    max_rounds: int | None = None,
 ) -> dict[str, Any]:
     """Stream SSE text deltas, bash tool loops, and usage from API providers."""
-    if provider not in ("openrouter", "openai_api", "gemini_api", "anthropic_api"):
+    if provider not in ("openrouter", "openai_api", "gemini_api", "anthropic_api", "openai_compat"):
         raise ValueError(f"Unsupported provider: {provider}")
 
+    t0 = time.monotonic()
+    deadline = (t0 + float(timeout_s)) if (timeout_s and float(timeout_s) > 0) else None
+    effective_max_rounds = _resolve_max_rounds(max_rounds, env_path)
+    max_tokens = _resolve_max_tokens(provider, env_path)
     work_dir = Path(cwd) if cwd else BASE_DIR
-    base_messages: list[dict[str, str]] = list(messages)
-    active_suffix: list[dict[str, Any]] = []
+    canonical_messages: list[dict[str, Any]] = [copy.deepcopy(m) for m in messages]
     last_raw_transcript = _read_raw_transcript(transcript_path)
-    reloaded_transcript: list[dict[str, str]] | None = None
+
+    def _sync_canonical() -> None:
+        nonlocal last_raw_transcript
+        if transcript_path is None:
+            return
+        try:
+            _atomic_write_text(
+                transcript_path,
+                json.dumps(canonical_messages, ensure_ascii=False, indent=2),
+                dir_mode=0o700,
+            )
+            last_raw_transcript = _read_raw_transcript(transcript_path)
+        except OSError:
+            pass
+
+    if transcript_path is not None and last_raw_transcript is None:
+        _sync_canonical()
 
     all_chunks: list[str] = []
+    terminal_reply: str = ""
     agg_tokens: int | None = None
     agg_in_tokens: int | None = None
     agg_out_tokens: int | None = None
+    agg_cached_tokens: int | None = None
+    agg_cache_write_tokens: int | None = None
     agg_usd: float | None = None
+    tool_rounds = 0
+    tool_calls = 0
     finish_reason: str | None = None
     saw_reasoning = False
     loop_warning = ""
+    in_flight: dict[str, Any] = {"committed": True}
 
-    def _maybe_reload_transcript() -> None:
-        nonlocal base_messages, last_raw_transcript, reloaded_transcript
-        if transcript_path is None:
-            return
-        raw_now = _read_raw_transcript(transcript_path)
-        if raw_now is None or raw_now == last_raw_transcript:
-            return
-        last_raw_transcript = raw_now
-        parsed = parse_valid_transcript(raw_now)
-        if parsed is not None:
-            base_messages = parsed
-            reloaded_transcript = parsed
+    def _check_deadline() -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Turn timed out.")
 
-    def _emit_usage(r_total: int | None, r_in: int | None, r_out: int | None) -> None:
+    def _sse_iter(url: str, *, headers: dict[str, str], payload: dict[str, Any]):
+        _check_deadline()
+        if deadline is not None:
+            return _iter_sse_json(url, headers=headers, payload=payload, timeout_s=timeout_s, deadline=deadline)
+        return _iter_sse_json(url, headers=headers, payload=payload, timeout_s=timeout_s)
+
+    def _run_bash(name: str, raw_args: str | None, preset: Any) -> tuple[dict[str, Any], str, bool]:
+        _check_deadline()
+        if deadline is not None:
+            return _execute_bash_call(
+                name, raw_args, preset, work_dir, on_event, transcript_path=transcript_path, deadline=deadline
+            )
+        return _execute_bash_call(name, raw_args, preset, work_dir, on_event, transcript_path=transcript_path)
+
+    def _reset_in_flight() -> None:
+        in_flight.clear()
+        in_flight.update(
+            {
+                "committed": False,
+                "chunks": [],
+                "total": None,
+                "in": None,
+                "out": None,
+                "cached": None,
+                "cache_write": None,
+                "usd": None,
+            }
+        )
+
+    def _build_partial_result() -> dict[str, Any]:
+        p_chunks = list(all_chunks)
+        p_tokens = agg_tokens
+        p_in = agg_in_tokens
+        p_out = agg_out_tokens
+        p_cached = agg_cached_tokens
+        p_cache_write = agg_cache_write_tokens
+        p_usd = agg_usd
+        if not in_flight.get("committed", True):
+            r_text = "".join(in_flight.get("chunks") or [])
+            if r_text.strip():
+                if p_chunks and not p_chunks[-1].endswith(("\n", " ", "\t")):
+                    p_chunks.append("\n")
+                p_chunks.append(r_text)
+            r_in = in_flight.get("in")
+            r_out = in_flight.get("out")
+            r_total = in_flight.get("total")
+            if r_total is None and (r_in is not None or r_out is not None):
+                r_total = (r_in or 0) + (r_out or 0)
+            if r_total is not None:
+                p_tokens = (p_tokens or 0) + r_total
+            if r_in is not None:
+                p_in = (p_in or 0) + r_in
+            if r_out is not None:
+                p_out = (p_out or 0) + r_out
+            if in_flight.get("cached") is not None:
+                p_cached = (p_cached or 0) + int(in_flight["cached"])
+            if in_flight.get("cache_write") is not None:
+                p_cache_write = (p_cache_write or 0) + int(in_flight["cache_write"])
+            if in_flight.get("usd") is not None:
+                p_usd = (p_usd or 0.0) + float(in_flight["usd"])
+        p_reply = "".join(p_chunks).strip()
+        p_warning = loop_warning or _empty_reply_warning(p_reply, saw_reasoning=saw_reasoning)
+        return {
+            "provider": provider,
+            "model": f"{provider}:{slug}",
+            "reply": p_reply,
+            "terminal_reply": terminal_reply,
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "tokens": p_tokens,
+            "input_tokens": p_in,
+            "output_tokens": p_out,
+            "cached_tokens": p_cached,
+            "cache_write_tokens": p_cache_write,
+            "usd": p_usd,
+            "tool_rounds": tool_rounds,
+            "tool_calls": tool_calls,
+            "rate_limit_used_pct": None,
+            "finish_reason": finish_reason,
+            "warning": p_warning,
+            "transcript_messages": copy.deepcopy(canonical_messages),
+        }
+
+    def _commit_tool_round(
+        assistant_msg: dict[str, Any],
+        tool_msgs: list[dict[str, Any]],
+    ) -> None:
+        nonlocal canonical_messages
+        if transcript_path is not None:
+            raw_now = _read_raw_transcript(transcript_path)
+            if raw_now is not None and raw_now != last_raw_transcript:
+                parsed = parse_valid_transcript(raw_now)
+                if parsed is not None:
+                    canonical_messages = parsed
+        canonical_messages.append(assistant_msg)
+        canonical_messages.extend(tool_msgs)
+        _sync_canonical()
+
+    def _emit_usage(
+        r_total: int | None,
+        r_in: int | None,
+        r_out: int | None,
+        r_cached: int | None = None,
+    ) -> None:
         eff_r_total = r_total
         if eff_r_total is None and (r_in is not None or r_out is not None):
             eff_r_total = (r_in or 0) + (r_out or 0)
@@ -2417,6 +3771,8 @@ def _stream_sse_api(
                 evt_usage["input_tokens"] = (agg_in_tokens or 0) + (r_in or 0)
             if agg_out_tokens is not None or r_out is not None:
                 evt_usage["output_tokens"] = (agg_out_tokens or 0) + (r_out or 0)
+            if agg_cached_tokens is not None or r_cached is not None:
+                evt_usage["cached_tokens"] = (agg_cached_tokens or 0) + (r_cached or 0)
             _emit_event(on_event, evt_usage)
 
     def _commit_round_usage(
@@ -2424,8 +3780,10 @@ def _stream_sse_api(
         r_in: int | None,
         r_out: int | None,
         r_usd: float | None,
+        r_cached: int | None = None,
+        r_cache_write: int | None = None,
     ) -> None:
-        nonlocal agg_tokens, agg_in_tokens, agg_out_tokens, agg_usd
+        nonlocal agg_tokens, agg_in_tokens, agg_out_tokens, agg_cached_tokens, agg_cache_write_tokens, agg_usd
         eff_r_total = r_total
         if eff_r_total is None and (r_in is not None or r_out is not None):
             eff_r_total = (r_in or 0) + (r_out or 0)
@@ -2435,6 +3793,10 @@ def _stream_sse_api(
             agg_in_tokens = (agg_in_tokens or 0) + r_in
         if r_out is not None:
             agg_out_tokens = (agg_out_tokens or 0) + r_out
+        if r_cached is not None:
+            agg_cached_tokens = (agg_cached_tokens or 0) + r_cached
+        if r_cache_write is not None:
+            agg_cache_write_tokens = (agg_cache_write_tokens or 0) + r_cache_write
         if r_usd is not None:
             agg_usd = (agg_usd or 0.0) + r_usd
 
@@ -2446,412 +3808,674 @@ def _stream_sse_api(
             all_chunks.append(round_text)
         return round_text
 
-    if provider in ("openrouter", "openai_api"):
-        is_or = provider == "openrouter"
-        key = _resolve_key(env_path, "OPENROUTER_API_KEY" if is_or else "OPENAI_API_KEY")
-        if not key:
-            raise RuntimeError(f"{'OPENROUTER_API_KEY' if is_or else 'OPENAI_API_KEY'} is not configured.")
-        url = "https://openrouter.ai/api/v1/chat/completions" if is_or else "https://api.openai.com/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {key}"}
-        if is_or:
-            headers.update({"HTTP-Referer": "https://localhost", "X-Title": "Vela CLI"})
-        tools_payload = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "bash",
-                    "description": BASH_TOOL_DESCRIPTION,
-                    "parameters": BASH_JSON_SCHEMA,
-                },
-            }
-        ]
-        for round_idx in range(MAX_TOOL_ROUNDS):
-            round_chunks: list[str] = []
-            round_total: int | None = None
-            round_in: int | None = None
-            round_out: int | None = None
-            round_usd: float | None = None
-            round_finish: str | None = None
-            tc_by_index: dict[int, dict[str, Any]] = {}
-
-            payload: dict[str, Any] = {
-                "model": slug,
-                "messages": _normalize_chat_messages(base_messages, system_prompt=system_prompt) + active_suffix,
-                "tools": tools_payload,
-                "stream": True,
-                "stream_options": {"include_usage": True},
-            }
-            for obj in _iter_sse_json(url, headers=headers, payload=payload, timeout_s=timeout_s):
-                choices = obj.get("choices") or []
-                if choices and isinstance(choices[0], dict):
-                    delta_obj = choices[0].get("delta") or {}
-                    if delta_obj.get("reasoning") or delta_obj.get("reasoning_content"):
-                        saw_reasoning = True
-                        _emit_event(on_event, {"type": "status", "text": "thinking"})
-                    delta = delta_obj.get("content")
-                    if delta:
-                        text = str(delta)
-                        round_chunks.append(text)
-                        _emit_event(on_event, {"type": "delta", "text": text})
-                    for tc in delta_obj.get("tool_calls") or []:
-                        if not isinstance(tc, dict):
-                            continue
-                        raw_idx = tc.get("index")
-                        idx = 0 if raw_idx is None else int(raw_idx)
-                        entry = tc_by_index.setdefault(idx, {"id": "", "name": "", "arg_parts": []})
-                        if tc.get("id"):
-                            entry["id"] = str(tc["id"])
-                        fn = tc.get("function") or {}
-                        if isinstance(fn, dict):
-                            if fn.get("name"):
-                                entry["name"] += str(fn["name"])
-                            if fn.get("arguments") is not None:
-                                entry["arg_parts"].append(str(fn["arguments"]))
-                    fr = choices[0].get("finish_reason")
-                    if fr:
-                        round_finish = str(fr)
-                usage = obj.get("usage")
-                if isinstance(usage, dict) and usage:
-                    if usage.get("total_tokens") is not None:
-                        round_total = int(usage["total_tokens"])
-                    if usage.get("prompt_tokens") is not None:
-                        round_in = int(usage["prompt_tokens"])
-                    if usage.get("completion_tokens") is not None:
-                        round_out = int(usage["completion_tokens"])
-                    if usage.get("cost") is not None:
-                        round_usd = float(usage["cost"])
-                    _emit_usage(round_total, round_in, round_out)
-
-            _commit_round_usage(round_total, round_in, round_out, round_usd)
-            round_text = _append_round_text(round_chunks)
-            finish_reason = round_finish
-            if not tc_by_index:
-                break
-
-            ordered_calls = []
-            for idx in sorted(tc_by_index):
-                entry = tc_by_index[idx]
-                ordered_calls.append({
-                    "id": entry["id"] or f"call_{round_idx}_{idx}",
-                    "name": entry["name"],
-                    "arguments": "".join(entry["arg_parts"]),
-                })
-            active_suffix.append({
-                "role": "assistant",
-                "content": round_text if round_text else None,
-                "tool_calls": [
-                    {
-                        "id": tc["id"],
-                        "type": "function",
-                        "function": {"name": tc["name"], "arguments": tc["arguments"]},
-                    }
-                    for tc in ordered_calls
-                ],
-            })
-            for tc in ordered_calls:
-                _, output, _ = _execute_bash_call(tc["name"], tc["arguments"], None, work_dir, on_event)
-                active_suffix.append({"role": "tool", "tool_call_id": tc["id"], "content": output})
-            _maybe_reload_transcript()
-        else:
-            loop_warning = f"Reached maximum tool rounds ({MAX_TOOL_ROUNDS})."
-
-    elif provider == "gemini_api":
-        key = _resolve_key(env_path, "GEMINI_API_KEY")
-        if not key:
-            raise RuntimeError("GEMINI_API_KEY is not configured.")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{slug}:streamGenerateContent?alt=sse&key={key}"
-        tools_payload = [
-            {
-                "functionDeclarations": [
-                    {
+    def _run_provider_loop() -> None:
+        nonlocal terminal_reply, tool_rounds, tool_calls, finish_reason, saw_reasoning, loop_warning
+        if provider in ("openrouter", "openai_api", "openai_compat"):
+            is_or = provider == "openrouter"
+            is_compat = provider == "openai_compat"
+            if is_compat:
+                base_url = _resolve_key(env_path, "OPENAI_COMPAT_BASE_URL")
+                url, _ = _compat_endpoints(base_url)
+                key = _resolve_key(env_path, "OPENAI_COMPAT_API_KEY")
+                headers = {"Authorization": f"Bearer {key}"} if key else {}
+            else:
+                key = _resolve_key(env_path, "OPENROUTER_API_KEY" if is_or else "OPENAI_API_KEY")
+                if not key:
+                    raise RuntimeError(f"{'OPENROUTER_API_KEY' if is_or else 'OPENAI_API_KEY'} is not configured.")
+                url = "https://openrouter.ai/api/v1/chat/completions" if is_or else "https://api.openai.com/v1/chat/completions"
+                headers = {"Authorization": f"Bearer {key}"}
+                if is_or:
+                    headers.update({"HTTP-Referer": "https://localhost", "X-Title": "Vela CLI"})
+            tools_payload = [
+                {
+                    "type": "function",
+                    "function": {
                         "name": "bash",
                         "description": BASH_TOOL_DESCRIPTION,
                         "parameters": BASH_JSON_SCHEMA,
-                    }
-                ]
-            }
-        ]
-        for _round_idx in range(MAX_TOOL_ROUNDS):
-            round_chunks = []
-            round_total = None
-            round_in = None
-            round_out = None
-            round_finish = None
-            model_parts: list[dict[str, Any]] = []
-            function_calls: list[dict[str, Any]] = []
+                    },
+                }
+            ]
+            round_idx = 0
+            while True:
+                _check_deadline()
+                if effective_max_rounds > 0 and round_idx >= effective_max_rounds:
+                    finish_reason = "max_rounds"
+                    loop_warning = f"Reached maximum tool rounds ({effective_max_rounds})."
+                    break
+                _reset_in_flight()
+                round_chunks: list[str] = in_flight["chunks"]
+                round_total: int | None = None
+                round_in: int | None = None
+                round_out: int | None = None
+                round_cached: int | None = None
+                round_cache_write: int | None = None
+                round_usd: float | None = None
+                round_finish: str | None = None
+                tc_by_index: dict[int, dict[str, Any]] = {}
 
-            sys_parts, contents = _build_gemini_contents(base_messages, system_prompt)
-            if contents and active_suffix and contents[-1]["role"] == active_suffix[0]["role"]:
-                merged_first = {**active_suffix[0], "parts": contents[-1]["parts"] + active_suffix[0]["parts"]}
-                full_contents = contents[:-1] + [merged_first] + active_suffix[1:]
-            else:
-                full_contents = contents + active_suffix
-            payload = {"contents": full_contents, "tools": tools_payload}
-            if sys_parts:
-                payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
-            for obj in _iter_sse_json(url, headers={}, payload=payload, timeout_s=timeout_s):
-                fb = obj.get("promptFeedback") or {}
-                if fb.get("blockReason"):
-                    round_finish = str(fb["blockReason"])
-                cands = obj.get("candidates") or []
-                if cands and isinstance(cands[0], dict):
-                    parts = ((cands[0].get("content") or {}).get("parts")) or []
-                    for p in parts:
-                        if not isinstance(p, dict):
-                            continue
-                        if isinstance(p.get("functionCall"), dict):
-                            model_parts.append(dict(p))
-                            function_calls.append(p["functionCall"])
-                        elif p.get("thought"):
+                req_msgs = _build_openai_messages(canonical_messages, system_prompt)
+                if is_or:
+                    req_msgs = _apply_openrouter_claude_cache(req_msgs, slug)
+
+                payload: dict[str, Any] = {
+                    "model": slug,
+                    "messages": req_msgs,
+                    "tools": tools_payload,
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                }
+                if max_tokens is not None:
+                    payload["max_tokens"] = max_tokens
+                for obj in _sse_iter(url, headers=headers, payload=payload):
+                    choices = obj.get("choices") or []
+                    if choices and isinstance(choices[0], dict):
+                        delta_obj = choices[0].get("delta") or {}
+                        if delta_obj.get("reasoning") or delta_obj.get("reasoning_content"):
                             saw_reasoning = True
                             _emit_event(on_event, {"type": "status", "text": "thinking"})
-                        elif p.get("text"):
-                            text = str(p["text"])
+                        delta = delta_obj.get("content")
+                        if delta:
+                            text = str(delta)
                             round_chunks.append(text)
                             _emit_event(on_event, {"type": "delta", "text": text})
-                            model_parts.append(dict(p))
-                    fr = cands[0].get("finishReason")
-                    if fr:
-                        round_finish = str(fr)
-                um = obj.get("usageMetadata")
-                if isinstance(um, dict) and um:
-                    if um.get("totalTokenCount") is not None:
-                        round_total = int(um["totalTokenCount"])
-                    if um.get("promptTokenCount") is not None:
-                        round_in = int(um["promptTokenCount"])
-                    if um.get("candidatesTokenCount") is not None:
-                        round_out = int(um["candidatesTokenCount"])
-                    _emit_usage(round_total, round_in, round_out)
+                        for tc in delta_obj.get("tool_calls") or []:
+                            if not isinstance(tc, dict):
+                                continue
+                            raw_idx = tc.get("index")
+                            idx = 0 if raw_idx is None else int(raw_idx)
+                            entry = tc_by_index.setdefault(idx, {"id": "", "name": "", "arg_parts": []})
+                            if tc.get("id"):
+                                entry["id"] = str(tc["id"])
+                            fn = tc.get("function") or {}
+                            if isinstance(fn, dict):
+                                if fn.get("name"):
+                                    entry["name"] += str(fn["name"])
+                                if fn.get("arguments") is not None:
+                                    entry["arg_parts"].append(str(fn["arguments"]))
+                        fr = choices[0].get("finish_reason")
+                        if fr:
+                            round_finish = str(fr)
+                    usage = obj.get("usage")
+                    if isinstance(usage, dict) and usage:
+                        if usage.get("total_tokens") is not None:
+                            round_total = int(usage["total_tokens"])
+                            in_flight["total"] = round_total
+                        if usage.get("prompt_tokens") is not None:
+                            round_in = int(usage["prompt_tokens"])
+                            in_flight["in"] = round_in
+                        if usage.get("completion_tokens") is not None:
+                            round_out = int(usage["completion_tokens"])
+                            in_flight["out"] = round_out
+                        ptd = usage.get("prompt_tokens_details")
+                        cached_val = ptd.get("cached_tokens") if isinstance(ptd, dict) else None
+                        if cached_val is None:
+                            cached_val = usage.get("cache_read_input_tokens")
+                        if cached_val is None:
+                            cached_val = usage.get("cached_tokens")
+                        if cached_val is not None:
+                            round_cached = int(cached_val)
+                            in_flight["cached"] = round_cached
+                        cw_val = ptd.get("cache_write_tokens") if isinstance(ptd, dict) else None
+                        if cw_val is None:
+                            cw_val = usage.get("cache_creation_input_tokens")
+                        if cw_val is not None:
+                            round_cache_write = int(cw_val)
+                            in_flight["cache_write"] = round_cache_write
+                        if usage.get("cost") is not None:
+                            round_usd = float(usage["cost"])
+                            in_flight["usd"] = round_usd
+                        _emit_usage(round_total, round_in, round_out, round_cached)
 
-            _commit_round_usage(round_total, round_in, round_out, None)
-            _append_round_text(round_chunks)
-            finish_reason = round_finish
-            if not function_calls:
-                break
+                _commit_round_usage(round_total, round_in, round_out, round_usd, round_cached, round_cache_write)
+                round_text = _append_round_text(round_chunks)
+                in_flight["committed"] = True
+                finish_reason = round_finish
+                if not tc_by_index:
+                    terminal_reply = round_text.strip()
+                    break
 
-            response_parts: list[dict[str, Any]] = []
-            for fc in function_calls:
-                fc_name = str(fc.get("name") or "")
-                _, output, _ = _execute_bash_call(fc_name, None, fc.get("args"), work_dir, on_event)
-                resp_body: dict[str, Any] = {
-                    "name": fc_name or "bash",
-                    "response": {"output": output},
+                ordered_calls = []
+                for idx in sorted(tc_by_index):
+                    entry = tc_by_index[idx]
+                    ordered_calls.append({
+                        "id": entry["id"] or f"call_{round_idx}_{idx}",
+                        "name": entry["name"],
+                        "arguments": "".join(entry["arg_parts"]),
+                    })
+                tool_rounds += 1
+                tool_calls += len(ordered_calls)
+                canonical_tool_calls: list[dict[str, Any]] = []
+                round_tool_msgs: list[dict[str, Any]] = []
+                for tc in ordered_calls:
+                    parsed_args, output, is_err = _run_bash(tc["name"], tc["arguments"], None)
+                    tc_args: Any = (
+                        tc["arguments"]
+                        if (is_err and parsed_args == {} and isinstance(tc["arguments"], str) and tc["arguments"])
+                        else parsed_args
+                    )
+                    canonical_tool_calls.append({
+                        "id": tc["id"],
+                        "name": tc["name"] or "bash",
+                        "arguments": tc_args,
+                    })
+                    tool_msg: dict[str, Any] = {
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": tc["name"] or "bash",
+                        "content": output,
+                    }
+                    if is_err:
+                        tool_msg["is_error"] = True
+                    round_tool_msgs.append(tool_msg)
+                round_assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": round_text,
+                    "tool_calls": canonical_tool_calls,
                 }
-                if fc.get("id"):
-                    resp_body["id"] = fc["id"]
-                response_parts.append({"functionResponse": resp_body})
-            active_suffix.append({"role": "model", "parts": model_parts})
-            active_suffix.append({"role": "user", "parts": response_parts})
-            _maybe_reload_transcript()
-        else:
-            loop_warning = f"Reached maximum tool rounds ({MAX_TOOL_ROUNDS})."
+                _commit_tool_round(round_assistant_msg, round_tool_msgs)
+                round_idx += 1
 
-    elif provider == "anthropic_api":
-        key = _resolve_key(env_path, "ANTHROPIC_API_KEY")
-        if not key:
-            raise RuntimeError("ANTHROPIC_API_KEY is not configured.")
-        headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
-        tools_payload = [
-            {
-                "name": "bash",
-                "description": BASH_TOOL_DESCRIPTION,
-                "input_schema": BASH_JSON_SCHEMA,
-            }
-        ]
-        for round_idx in range(MAX_TOOL_ROUNDS):
-            round_chunks = []
-            round_in = None
-            round_out = None
-            round_finish = None
-            tool_blocks: dict[int, dict[str, Any]] = {}
-            tool_order: list[int] = []
-            last_tool_idx: int | None = None
-
-            sys_parts, api_msgs = _build_anthropic_messages(base_messages, system_prompt)
-            if api_msgs and active_suffix and api_msgs[-1]["role"] == active_suffix[0]["role"]:
-                prev_content = api_msgs[-1]["content"]
-                next_content = active_suffix[0]["content"]
-                prev_blocks = [{"type": "text", "text": prev_content}] if isinstance(prev_content, str) else list(prev_content)
-                next_blocks = [{"type": "text", "text": next_content}] if isinstance(next_content, str) else list(next_content)
-                merged_first = {**active_suffix[0], "content": prev_blocks + next_blocks}
-                full_msgs = api_msgs[:-1] + [merged_first] + active_suffix[1:]
-            else:
-                full_msgs = api_msgs + active_suffix
-            payload = {
-                "model": slug,
-                "max_tokens": 4096,
-                "messages": full_msgs,
-                "tools": tools_payload,
-                "stream": True,
-            }
-            if sys_parts:
-                payload["system"] = "\n\n".join(sys_parts)
-            for obj in _iter_sse_json("https://api.anthropic.com/v1/messages", headers=headers, payload=payload, timeout_s=timeout_s):
-                etype = obj.get("type")
-                if etype == "content_block_start":
-                    cb = obj.get("content_block") or {}
-                    if isinstance(cb, dict) and cb.get("type") == "tool_use":
-                        raw_idx = obj.get("index")
-                        idx = len(tool_blocks) if raw_idx is None else int(raw_idx)
-                        tool_blocks[idx] = {
-                            "id": str(cb.get("id") or f"tu_{round_idx}_{idx}"),
-                            "name": str(cb.get("name") or ""),
-                            "preset_input": cb.get("input") if cb.get("input") else None,
-                            "json_parts": [],
+        elif provider == "gemini_api":
+            key = _resolve_key(env_path, "GEMINI_API_KEY")
+            if not key:
+                raise RuntimeError("GEMINI_API_KEY is not configured.")
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{slug}:streamGenerateContent?alt=sse&key={key}"
+            tools_payload = [
+                {
+                    "functionDeclarations": [
+                        {
+                            "name": "bash",
+                            "description": BASH_TOOL_DESCRIPTION,
+                            "parameters": BASH_JSON_SCHEMA,
                         }
-                        if idx not in tool_order:
-                            tool_order.append(idx)
-                        last_tool_idx = idx
-                elif etype == "content_block_delta":
-                    delta_obj = obj.get("delta") or {}
-                    dtype = delta_obj.get("type")
-                    if dtype == "thinking_delta":
-                        saw_reasoning = True
-                        _emit_event(on_event, {"type": "status", "text": "thinking"})
-                    elif dtype == "text_delta" and delta_obj.get("text"):
-                        text = str(delta_obj["text"])
-                        round_chunks.append(text)
-                        _emit_event(on_event, {"type": "delta", "text": text})
-                    elif dtype == "input_json_delta":
-                        raw_idx = obj.get("index")
-                        idx = last_tool_idx if raw_idx is None else int(raw_idx)
-                        pj = delta_obj.get("partial_json")
-                        if idx is not None and idx in tool_blocks and pj is not None:
-                            tool_blocks[idx]["json_parts"].append(str(pj))
-                elif etype == "message_start":
-                    u = ((obj.get("message") or {}).get("usage")) or {}
-                    if u.get("input_tokens") is not None:
-                        round_in = int(u["input_tokens"])
-                elif etype == "message_delta":
-                    sr = (obj.get("delta") or {}).get("stop_reason")
-                    if sr:
-                        round_finish = str(sr)
-                    u = obj.get("usage") or {}
-                    if u.get("input_tokens") is not None:
-                        round_in = int(u["input_tokens"])
-                    if u.get("output_tokens") is not None:
-                        round_out = int(u["output_tokens"])
-                    if (round_in or 0) + (round_out or 0) > 0:
-                        _emit_usage(None, round_in, round_out)
-
-            _commit_round_usage(None, round_in, round_out, None)
-            round_text = _append_round_text(round_chunks)
-            finish_reason = round_finish
-            if not tool_order:
-                break
-
-            assistant_content: list[dict[str, Any]] = []
-            if round_text:
-                assistant_content.append({"type": "text", "text": round_text})
-            tool_result_blocks: list[dict[str, Any]] = []
-            for idx in tool_order:
-                tb = tool_blocks[idx]
-                raw_json = "".join(tb["json_parts"])
-                parsed_args, output, is_err = _execute_bash_call(
-                    tb["name"], raw_json, tb["preset_input"], work_dir, on_event
-                )
-                assistant_content.append({
-                    "type": "tool_use",
-                    "id": tb["id"],
-                    "name": tb["name"],
-                    "input": parsed_args,
-                })
-                result_block: dict[str, Any] = {
-                    "type": "tool_result",
-                    "tool_use_id": tb["id"],
-                    "content": output,
+                    ]
                 }
-                if is_err:
-                    result_block["is_error"] = True
-                tool_result_blocks.append(result_block)
-            active_suffix.append({"role": "assistant", "content": assistant_content})
-            active_suffix.append({"role": "user", "content": tool_result_blocks})
-            _maybe_reload_transcript()
-        else:
-            loop_warning = f"Reached maximum tool rounds ({MAX_TOOL_ROUNDS})."
+            ]
+            round_idx = 0
+            while True:
+                _check_deadline()
+                if effective_max_rounds > 0 and round_idx >= effective_max_rounds:
+                    finish_reason = "max_rounds"
+                    loop_warning = f"Reached maximum tool rounds ({effective_max_rounds})."
+                    break
+                _reset_in_flight()
+                round_chunks = in_flight["chunks"]
+                round_total = None
+                round_in = None
+                round_out = None
+                round_cached = None
+                round_finish = None
+                model_parts: list[dict[str, Any]] = []
+                function_calls: list[dict[str, Any]] = []
+
+                sys_parts, full_contents = _build_gemini_contents(canonical_messages, system_prompt)
+                payload = {"contents": full_contents, "tools": tools_payload}
+                if sys_parts:
+                    payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
+                if max_tokens is not None:
+                    payload["generationConfig"] = {"maxOutputTokens": max_tokens}
+                for obj in _sse_iter(url, headers={}, payload=payload):
+                    fb = obj.get("promptFeedback") or {}
+                    if fb.get("blockReason"):
+                        round_finish = str(fb["blockReason"])
+                    cands = obj.get("candidates") or []
+                    if cands and isinstance(cands[0], dict):
+                        parts = ((cands[0].get("content") or {}).get("parts")) or []
+                        for p in parts:
+                            if not isinstance(p, dict):
+                                continue
+                            if isinstance(p.get("functionCall"), dict):
+                                model_parts.append(dict(p))
+                                function_calls.append(p["functionCall"])
+                            elif p.get("thought"):
+                                saw_reasoning = True
+                                _emit_event(on_event, {"type": "status", "text": "thinking"})
+                            elif p.get("text"):
+                                text = str(p["text"])
+                                round_chunks.append(text)
+                                _emit_event(on_event, {"type": "delta", "text": text})
+                                model_parts.append(dict(p))
+                        fr = cands[0].get("finishReason")
+                        if fr:
+                            round_finish = str(fr)
+                    um = obj.get("usageMetadata")
+                    if isinstance(um, dict) and um:
+                        if um.get("totalTokenCount") is not None:
+                            round_total = int(um["totalTokenCount"])
+                            in_flight["total"] = round_total
+                        if um.get("promptTokenCount") is not None:
+                            round_in = int(um["promptTokenCount"])
+                            in_flight["in"] = round_in
+                        if um.get("candidatesTokenCount") is not None:
+                            round_out = int(um["candidatesTokenCount"])
+                            in_flight["out"] = round_out
+                        if um.get("cachedContentTokenCount") is not None:
+                            round_cached = int(um["cachedContentTokenCount"])
+                            in_flight["cached"] = round_cached
+                        _emit_usage(round_total, round_in, round_out, round_cached)
+
+                _commit_round_usage(round_total, round_in, round_out, None, round_cached, None)
+                round_text = _append_round_text(round_chunks)
+                in_flight["committed"] = True
+                finish_reason = round_finish
+                if not function_calls:
+                    terminal_reply = round_text.strip()
+                    break
+
+                tool_rounds += 1
+                tool_calls += len(function_calls)
+                canonical_tool_calls = []
+                round_tool_msgs = []
+                for fc_idx, fc in enumerate(function_calls):
+                    fc_name = str(fc.get("name") or "") or "bash"
+                    tc_id = str(fc.get("id") or f"gem_{round_idx}_{fc_idx}")
+                    parsed_args, output, is_err = _run_bash(fc_name, None, fc.get("args"))
+                    canonical_tool_calls.append({
+                        "id": tc_id,
+                        "name": fc_name,
+                        "arguments": parsed_args if isinstance(parsed_args, dict) else {},
+                    })
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "name": fc_name,
+                        "content": output,
+                    }
+                    if is_err:
+                        tool_msg["is_error"] = True
+                    round_tool_msgs.append(tool_msg)
+                round_assistant_msg = {
+                    "role": "assistant",
+                    "content": round_text,
+                    "tool_calls": canonical_tool_calls,
+                    "gemini_parts": model_parts,
+                }
+                _commit_tool_round(round_assistant_msg, round_tool_msgs)
+                round_idx += 1
+
+        elif provider == "anthropic_api":
+            key = _resolve_key(env_path, "ANTHROPIC_API_KEY")
+            if not key:
+                raise RuntimeError("ANTHROPIC_API_KEY is not configured.")
+            headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+            thinking_budget = _resolve_thinking_budget(env_path)
+            tools_payload = [
+                {
+                    "name": "bash",
+                    "description": BASH_TOOL_DESCRIPTION,
+                    "input_schema": BASH_JSON_SCHEMA,
+                }
+            ]
+            round_idx = 0
+            while True:
+                _check_deadline()
+                if effective_max_rounds > 0 and round_idx >= effective_max_rounds:
+                    finish_reason = "max_rounds"
+                    loop_warning = f"Reached maximum tool rounds ({effective_max_rounds})."
+                    break
+                _reset_in_flight()
+                round_chunks = in_flight["chunks"]
+                round_raw_in: int | None = None
+                round_in = None
+                round_out = None
+                round_cached = None
+                round_cache_write = None
+                round_finish = None
+                tool_blocks: dict[int, dict[str, Any]] = {}
+                tool_order: list[int] = []
+                last_tool_idx: int | None = None
+                thinking_blocks: dict[int, dict[str, Any]] = {}
+                thinking_order: list[int] = []
+                last_thinking_idx: int | None = None
+
+                sys_parts, full_msgs = _build_anthropic_messages(canonical_messages, system_prompt)
+                sys_blocks, cached_tools, cached_msgs = _apply_anthropic_cache_breakpoints(
+                    sys_parts, tools_payload, full_msgs
+                )
+                payload = {
+                    "model": slug,
+                    "max_tokens": max_tokens if max_tokens is not None else DEFAULT_ANTHROPIC_MAX_TOKENS,
+                    "messages": cached_msgs,
+                    "tools": cached_tools,
+                    "stream": True,
+                }
+                if sys_blocks:
+                    payload["system"] = sys_blocks
+                if thinking_budget is not None:
+                    payload["thinking"] = {"type": "enabled", "budget_tokens": thinking_budget}
+                    payload["max_tokens"] = max(payload["max_tokens"], thinking_budget + 1024)
+
+                for obj in _sse_iter("https://api.anthropic.com/v1/messages", headers=headers, payload=payload):
+                    etype = obj.get("type")
+                    if etype == "content_block_start":
+                        cb = obj.get("content_block") or {}
+                        if isinstance(cb, dict):
+                            cb_type = cb.get("type")
+                            if cb_type == "tool_use":
+                                raw_idx = obj.get("index")
+                                idx = len(tool_blocks) if raw_idx is None else int(raw_idx)
+                                tool_blocks[idx] = {
+                                    "id": str(cb.get("id") or f"tu_{round_idx}_{idx}"),
+                                    "name": str(cb.get("name") or ""),
+                                    "preset_input": cb.get("input") if cb.get("input") else None,
+                                    "json_parts": [],
+                                }
+                                if idx not in tool_order:
+                                    tool_order.append(idx)
+                                last_tool_idx = idx
+                            elif cb_type == "thinking":
+                                raw_idx = obj.get("index")
+                                idx = len(thinking_blocks) if raw_idx is None else int(raw_idx)
+                                thinking_blocks[idx] = {
+                                    "type": "thinking",
+                                    "thinking_parts": [str(cb["thinking"])] if cb.get("thinking") else [],
+                                    "signature_parts": [str(cb["signature"])] if cb.get("signature") else [],
+                                }
+                                if idx not in thinking_order:
+                                    thinking_order.append(idx)
+                                last_thinking_idx = idx
+                                saw_reasoning = True
+                                _emit_event(on_event, {"type": "status", "text": "thinking"})
+                            elif cb_type == "redacted_thinking":
+                                raw_idx = obj.get("index")
+                                idx = len(thinking_blocks) if raw_idx is None else int(raw_idx)
+                                thinking_blocks[idx] = {
+                                    "type": "redacted_thinking",
+                                    "data": str(cb.get("data") or ""),
+                                }
+                                if idx not in thinking_order:
+                                    thinking_order.append(idx)
+                                last_thinking_idx = idx
+                                saw_reasoning = True
+                                _emit_event(on_event, {"type": "status", "text": "thinking"})
+                    elif etype == "content_block_delta":
+                        delta_obj = obj.get("delta") or {}
+                        dtype = delta_obj.get("type")
+                        if dtype == "thinking_delta":
+                            saw_reasoning = True
+                            _emit_event(on_event, {"type": "status", "text": "thinking"})
+                            raw_idx = obj.get("index")
+                            idx = last_thinking_idx if raw_idx is None else int(raw_idx)
+                            t_part = delta_obj.get("thinking")
+                            if idx is not None and t_part is not None:
+                                if idx not in thinking_blocks:
+                                    thinking_blocks[idx] = {
+                                        "type": "thinking",
+                                        "thinking_parts": [],
+                                        "signature_parts": [],
+                                    }
+                                    thinking_order.append(idx)
+                                if thinking_blocks[idx].get("type") == "thinking":
+                                    thinking_blocks[idx]["thinking_parts"].append(str(t_part))
+                                last_thinking_idx = idx
+                        elif dtype == "signature_delta":
+                            raw_idx = obj.get("index")
+                            idx = last_thinking_idx if raw_idx is None else int(raw_idx)
+                            s_part = delta_obj.get("signature")
+                            if idx is not None and idx in thinking_blocks and s_part is not None:
+                                if thinking_blocks[idx].get("type") == "thinking":
+                                    thinking_blocks[idx]["signature_parts"].append(str(s_part))
+                        elif dtype == "text_delta" and delta_obj.get("text"):
+                            text = str(delta_obj["text"])
+                            round_chunks.append(text)
+                            _emit_event(on_event, {"type": "delta", "text": text})
+                        elif dtype == "input_json_delta":
+                            raw_idx = obj.get("index")
+                            idx = last_tool_idx if raw_idx is None else int(raw_idx)
+                            pj = delta_obj.get("partial_json")
+                            if idx is not None and idx in tool_blocks and pj is not None:
+                                tool_blocks[idx]["json_parts"].append(str(pj))
+                    elif etype == "message_start":
+                        u = ((obj.get("message") or {}).get("usage")) or {}
+                        if isinstance(u, dict):
+                            if u.get("input_tokens") is not None:
+                                round_raw_in = int(u["input_tokens"])
+                            if u.get("cache_read_input_tokens") is not None:
+                                round_cached = int(u["cache_read_input_tokens"])
+                                in_flight["cached"] = round_cached
+                            if u.get("cache_creation_input_tokens") is not None:
+                                round_cache_write = int(u["cache_creation_input_tokens"])
+                                in_flight["cache_write"] = round_cache_write
+                            if u.get("output_tokens") is not None:
+                                round_out = int(u["output_tokens"])
+                                in_flight["out"] = round_out
+                            if round_raw_in is not None or round_cached is not None or round_cache_write is not None:
+                                in_flight["in"] = (round_raw_in or 0) + (round_cached or 0) + (round_cache_write or 0)
+                    elif etype == "message_delta":
+                        sr = (obj.get("delta") or {}).get("stop_reason")
+                        if sr:
+                            round_finish = str(sr)
+                        u = obj.get("usage") or {}
+                        if isinstance(u, dict):
+                            if u.get("input_tokens") is not None:
+                                round_raw_in = int(u["input_tokens"])
+                            if u.get("cache_read_input_tokens") is not None:
+                                round_cached = int(u["cache_read_input_tokens"])
+                                in_flight["cached"] = round_cached
+                            if u.get("cache_creation_input_tokens") is not None:
+                                round_cache_write = int(u["cache_creation_input_tokens"])
+                                in_flight["cache_write"] = round_cache_write
+                            if u.get("output_tokens") is not None:
+                                round_out = int(u["output_tokens"])
+                                in_flight["out"] = round_out
+                        if round_raw_in is not None or round_cached is not None or round_cache_write is not None:
+                            round_in = (round_raw_in or 0) + (round_cached or 0) + (round_cache_write or 0)
+                            in_flight["in"] = round_in
+                        if (round_in or 0) + (round_out or 0) > 0:
+                            _emit_usage(None, round_in, round_out, round_cached)
+
+                if round_raw_in is not None or round_cached is not None or round_cache_write is not None:
+                    round_in = (round_raw_in or 0) + (round_cached or 0) + (round_cache_write or 0)
+                _commit_round_usage(None, round_in, round_out, None, round_cached, round_cache_write)
+                round_text = _append_round_text(round_chunks)
+                in_flight["committed"] = True
+                finish_reason = round_finish
+                if not tool_order:
+                    terminal_reply = round_text.strip()
+                    break
+
+                tool_rounds += 1
+                tool_calls += len(tool_order)
+                canonical_thinking: list[dict[str, Any]] = []
+                for idx in thinking_order:
+                    tb_think = thinking_blocks[idx]
+                    if tb_think.get("type") == "redacted_thinking":
+                        canonical_thinking.append({
+                            "type": "redacted_thinking",
+                            "data": tb_think.get("data") or "",
+                        })
+                    else:
+                        canonical_thinking.append({
+                            "type": "thinking",
+                            "thinking": "".join(tb_think["thinking_parts"]),
+                            "signature": "".join(tb_think["signature_parts"]),
+                        })
+                canonical_tool_calls = []
+                round_tool_msgs = []
+                for idx in tool_order:
+                    tb = tool_blocks[idx]
+                    raw_json = "".join(tb["json_parts"])
+                    parsed_args, output, is_err = _run_bash(tb["name"], raw_json, tb["preset_input"])
+                    canonical_tool_calls.append({
+                        "id": tb["id"],
+                        "name": tb["name"] or "bash",
+                        "arguments": parsed_args,
+                    })
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": tb["id"],
+                        "name": tb["name"] or "bash",
+                        "content": output,
+                    }
+                    if is_err:
+                        tool_msg["is_error"] = True
+                    round_tool_msgs.append(tool_msg)
+                round_assistant_msg = {
+                    "role": "assistant",
+                    "content": round_text,
+                    "tool_calls": canonical_tool_calls,
+                }
+                if canonical_thinking:
+                    round_assistant_msg["thinking"] = canonical_thinking
+                _commit_tool_round(round_assistant_msg, round_tool_msgs)
+                round_idx += 1
+
+    try:
+        _run_provider_loop()
+    except TurnExecutionError:
+        raise
+    except KeyboardInterrupt as exc:
+        raise TurnExecutionError("interrupted", partial_result=_build_partial_result(), interrupted=True) from exc
+    except Exception as exc:
+        raise TurnExecutionError(
+            str(exc) or exc.__class__.__name__,
+            partial_result=_build_partial_result(),
+            interrupted=False,
+        ) from exc
 
     reply = "".join(all_chunks).strip()
     warning = loop_warning or _empty_reply_warning(reply, saw_reasoning=saw_reasoning)
     return {
         "reply": reply,
+        "terminal_reply": terminal_reply,
         "tokens": agg_tokens,
         "input_tokens": agg_in_tokens,
         "output_tokens": agg_out_tokens,
+        "cached_tokens": agg_cached_tokens,
+        "cache_write_tokens": agg_cache_write_tokens,
+        "tool_rounds": tool_rounds,
+        "tool_calls": tool_calls,
         "usd": agg_usd,
         "rate_limit_used_pct": None,
         "finish_reason": finish_reason,
         "warning": warning,
-        "transcript_messages": reloaded_transcript,
+        "transcript_messages": copy.deepcopy(canonical_messages),
     }
 
 
 def stream_model_messages(
     model_spec: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     env_path: Path,
     system_prompt: str = "",
     cwd: Path | str | None = None,
     sandbox: str = "yolo",
     on_event: Callable[[dict[str, Any]], None] | None = None,
     codex_session: CodexAppServerSession | None = None,
-    timeout_s: float = 600.0,
+    timeout_s: float = 0.0,
     transcript_path: Path | None = None,
+    max_rounds: int | None = None,
 ) -> dict[str, Any]:
     """Stream multi-turn response events from any supported provider."""
     _ = sandbox
     provider, slug = _resolve_provider_and_slug(model_spec, env_path)
     work_dir = Path(cwd) if cwd else BASE_DIR
     t0 = time.monotonic()
+    billing = "oauth" if provider in ("chatgpt_oauth", "google_oauth") else "api_key"
 
-    if provider == "chatgpt_oauth":
-        own_session = codex_session is None
-        sess = codex_session or CodexAppServerSession(cwd=work_dir, timeout_s=timeout_s)
-        sess.set_context(cwd=work_dir)
-        # If thread already lives and history ends with user prompt, send only latest user input.
-        if sess.thread_id and sess.model_slug == slug and sess.base_instructions == system_prompt.strip() and messages and messages[-1].get("role") == "user":
-            prompt_text = str(messages[-1].get("content") or "")
-        else:
-            prompt_text = format_messages_for_cli(messages, system_prompt="")
-        try:
-            res = sess.run_turn(
+    def _enrich_partial(raw: dict[str, Any] | None) -> dict[str, Any]:
+        partial = dict(raw or {})
+        partial["provider"] = provider
+        partial["model"] = f"{provider}:{slug}"
+        partial["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        partial.setdefault("reply", "")
+        partial.setdefault(
+            "terminal_reply",
+            "" if partial.get("transcript_messages") is not None else partial.get("reply", ""),
+        )
+        partial.setdefault("tokens", None)
+        partial.setdefault("input_tokens", None)
+        partial.setdefault("output_tokens", None)
+        partial.setdefault("cached_tokens", None)
+        partial.setdefault("cache_write_tokens", None)
+        partial["usd"] = 0.0 if billing == "oauth" else partial.get("usd")
+        partial.setdefault("tool_rounds", 0)
+        partial.setdefault("tool_calls", 0)
+        partial.setdefault("finish_reason", None)
+        partial.setdefault("warning", "")
+        partial.setdefault("transcript_messages", None)
+        return partial
+
+    try:
+        if provider == "chatgpt_oauth":
+            own_session = codex_session is None
+            sess = codex_session or CodexAppServerSession(cwd=work_dir, timeout_s=timeout_s, transcript_path=transcript_path)
+            sess.set_context(cwd=work_dir, transcript_path=transcript_path)
+            # If thread already lives and history ends with user prompt, send only latest user input.
+            if sess.thread_id and sess.model_slug == slug and sess.base_instructions == system_prompt.strip() and messages and messages[-1].get("role") == "user":
+                latest_text = str(messages[-1].get("content") or "")
+                img_notes = _format_image_notes(messages[-1])
+                prompt_text = "\n".join([p for p in (latest_text, *img_notes) if p]) if img_notes else latest_text
+            else:
+                prompt_text = format_messages_for_cli(messages, system_prompt="")
+            try:
+                res = sess.run_turn(
+                    slug,
+                    prompt_text,
+                    base_instructions=system_prompt.strip(),
+                    on_event=on_event,
+                    timeout_s=timeout_s,
+                )
+            finally:
+                if own_session:
+                    sess.close()
+        elif provider == "google_oauth":
+            cli_prompt = format_messages_for_cli(messages, system_prompt="")
+            res = _stream_google_oauth(
                 slug,
-                prompt_text,
-                base_instructions=system_prompt.strip(),
+                cli_prompt,
+                cwd=work_dir,
+                system_prompt=system_prompt,
                 on_event=on_event,
                 timeout_s=timeout_s,
+                transcript_path=transcript_path,
             )
-        finally:
-            if own_session:
-                sess.close()
-    elif provider == "google_oauth":
-        cli_prompt = format_messages_for_cli(messages, system_prompt="")
-        res = _stream_google_oauth(slug, cli_prompt, cwd=work_dir, system_prompt=system_prompt, on_event=on_event, timeout_s=timeout_s)
-    else:
-        _emit_event(on_event, {"type": "status", "text": "thinking"})
-        res = _stream_sse_api(
-            provider,
-            slug,
-            messages,
-            env_path,
-            system_prompt=system_prompt,
-            on_event=on_event,
-            timeout_s=timeout_s,
-            cwd=work_dir,
-            transcript_path=transcript_path,
-        )
+        else:
+            _emit_event(on_event, {"type": "status", "text": "thinking"})
+            res = _stream_sse_api(
+                provider,
+                slug,
+                messages,
+                env_path,
+                system_prompt=system_prompt,
+                on_event=on_event,
+                timeout_s=timeout_s,
+                cwd=work_dir,
+                transcript_path=transcript_path,
+                max_rounds=max_rounds,
+            )
+    except TurnExecutionError as exc:
+        raise TurnExecutionError(
+            str(exc),
+            partial_result=_enrich_partial(exc.partial_result),
+            interrupted=exc.interrupted,
+        ) from (exc.__cause__ or exc)
+    except KeyboardInterrupt as exc:
+        raise TurnExecutionError("interrupted", partial_result=_enrich_partial(None), interrupted=True) from exc
+    except Exception as exc:
+        raise TurnExecutionError(
+            str(exc) or exc.__class__.__name__,
+            partial_result=_enrich_partial(None),
+            interrupted=False,
+        ) from exc
 
-    billing = "oauth" if provider in ("chatgpt_oauth", "google_oauth") else "api_key"
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     return {
         "ok": True,
         "provider": provider,
         "model": f"{provider}:{slug}",
         "reply": res.get("reply") or "",
+        "terminal_reply": res["terminal_reply"] if "terminal_reply" in res else (res.get("reply") or ""),
         "elapsed_ms": elapsed_ms,
         "billing": billing,
         "tokens": res.get("tokens"),
         "input_tokens": res.get("input_tokens"),
         "output_tokens": res.get("output_tokens"),
+        "cached_tokens": res.get("cached_tokens"),
+        "cache_write_tokens": res.get("cache_write_tokens"),
+        "tool_rounds": res.get("tool_rounds", 0),
+        "tool_calls": res.get("tool_calls", 0),
         "usd": 0.0 if billing == "oauth" else res.get("usd"),
         "rate_limit_used_pct": res.get("rate_limit_used_pct"),
         "finish_reason": res.get("finish_reason"),

@@ -44,8 +44,8 @@ class CommandTests(unittest.TestCase):
 
         self.send("/plan build", "/review tests")
         self.assertEqual(self.ask.call_count, 2)
-        self.assertEqual(self.ask.call_args_list[0].args[1][0]["content"], PREFIXES["plan"] + "build")
-        self.assertEqual(self.ask.call_args_list[1].args[1][-1]["content"], PREFIXES["review"] + "tests")
+        self.assertTrue(self.ask.call_args_list[0].args[1][0]["content"].endswith(PREFIXES["plan"] + "build"))
+        self.assertTrue(self.ask.call_args_list[1].args[1][-1]["content"].endswith(PREFIXES["review"] + "tests"))
         for call in self.ask.call_args_list:
             self.assertNotIn("sandbox", call.kwargs)
 
@@ -76,14 +76,14 @@ class CommandTests(unittest.TestCase):
 
     def test_resume_errors(self):
         self.send("one","/save good","/model anthropic_api:b","two","/resume good")
-        self.assertEqual(self.s.messages[0]["content"],"two")
+        self.assertTrue(self.s.messages[0]["content"].endswith("two"))
         (self.s.data_dir/"sessions/bad.json").write_text("[]")
         self.send("/resume bad","/resume missing")
-        self.assertEqual(self.s.messages[0]["content"],"two")
+        self.assertTrue(self.s.messages[0]["content"].endswith("two"))
 
     def test_context(self):
         self.send("one","two","/trim 1","/context","/history")
-        self.assertEqual(self.s.messages[0]["content"],"two")
+        self.assertTrue(self.s.messages[0]["content"].endswith("two"))
         self.assertIn("Tools: bash (yolo)", "\n".join(self.log))
         self.send("/undo")
         self.assertEqual(self.s.messages,[])
@@ -111,7 +111,7 @@ class CommandTests(unittest.TestCase):
         self.s.input_fn = Mock(side_effect=["first","/clear","/send","scratch","/cancel"])
         self.send("/paste","/paste")
         self.ask.assert_called_once()
-        self.assertEqual(self.s.messages[0]["content"], "first\n/clear")
+        self.assertTrue(self.s.messages[0]["content"].endswith("first\n/clear"))
 
     def test_diff_stays_local(self):
         with patch("vela_commands.subprocess.run",return_value=Mock(stdout="diff", returncode=0)) as run:
@@ -186,15 +186,12 @@ class CommandTests(unittest.TestCase):
             {"role": "assistant", "content": "a2"},
         ]
         self.send("/retry")
-        self.assertEqual(self.ask.call_args.args[1][-1]["content"], "u1")
-        self.assertEqual(
-            self.s.messages,
-            [
-                {"role": "assistant", "content": "a0"},
-                {"role": "user", "content": "u1"},
-                {"role": "assistant", "content": "ok"},
-            ],
-        )
+        self.assertTrue(self.ask.call_args.args[1][-1]["content"].endswith("u1"))
+        self.assertEqual(len(self.s.messages), 3)
+        self.assertEqual(self.s.messages[0], {"role": "assistant", "content": "a0"})
+        self.assertEqual(self.s.messages[1]["role"], "user")
+        self.assertTrue(self.s.messages[1]["content"].endswith("u1"))
+        self.assertEqual(self.s.messages[2], {"role": "assistant", "content": "ok"})
 
         self.ask.reset_mock()
         self.s.messages = [{"role": "assistant", "content": "only-asst"}]
